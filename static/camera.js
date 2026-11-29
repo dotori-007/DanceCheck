@@ -64,16 +64,17 @@ function updateCamLabel() {
 }
 updateCamLabel();
 
-// 1. 카메라 스트림 시작
+// 1. 카메라 스트림 시작 (안정적 Fallback 지원)
 async function startCamera() {
   if (stream) {
     stream.getTracks().forEach(t => t.stop());
   }
 
+  // 모바일 Safari/Chrome 호환 제약조건
   const constraints = {
     audio: false,
     video: {
-      facingMode: facingMode,
+      facingMode: { ideal: facingMode },
       width: { ideal: 1280 },
       height: { ideal: 720 }
     }
@@ -81,22 +82,41 @@ async function startCamera() {
 
   try {
     stream = await navigator.mediaDevices.getUserMedia(constraints);
-    video.srcObject = stream;
-    await new Promise(resolve => {
-      video.onloadedmetadata = () => resolve();
-    });
-    await video.play();
-
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-
-    video.classList.toggle("mirrored", facingMode === "user");
-
-    initMediaRecorder();
-  } catch (err) {
-    console.error("카메라 권한 획득 실패:", err);
-    alert("카메라를 시작할 수 없습니다: " + err.message);
+  } catch (firstErr) {
+    console.warn("이상적 제약조건 실패, 기본 비디오 제약조건으로 재시도:", firstErr);
+    try {
+      // 제약조건 완화 2차 시도
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    } catch (secondErr) {
+      console.error("카메라 권한 획득 최종 실패:", secondErr);
+      const isHttps = window.location.protocol === "https:";
+      let msg = "카메라를 시작할 수 없습니다.\n\n";
+      if (!isHttps) {
+        msg += "⚠️ 모바일 브라우저는 HTTPS 보안 연결에서만 카메라를 허용합니다. Render 호스팅 주소(https://...)로 접속해 주세요.";
+      } else {
+        msg += "⚠️ 브라우저 주소창 좌측의 '자물쇠' 또는 '설정' 아이콘을 눌러 카메라 권한을 '허용'으로 변경해 주세요.";
+      }
+      alert(msg);
+      return;
+    }
   }
+
+  video.srcObject = stream;
+  video.setAttribute("playsinline", "");
+  video.setAttribute("autoplay", "");
+  video.setAttribute("muted", "");
+
+  await new Promise(resolve => {
+    video.onloadedmetadata = () => resolve();
+  });
+  await video.play().catch(e => console.warn("video play catch:", e));
+
+  canvas.width = video.videoWidth || 640;
+  canvas.height = video.videoHeight || 480;
+
+  video.classList.toggle("mirrored", facingMode === "user");
+
+  initMediaRecorder();
 }
 
 // 2. 비디오 순환 버퍼 초기화 (최근 5~6초 상시 녹화)
@@ -164,14 +184,12 @@ function connectSurveillanceWebSocket() {
   };
 }
 
-// 4. 썸네일 캡처 및 WebSocket 전송
+// 4. 썸네일 캡처 및 전송 (WebSocket 우선, HTTP Fallback 내장)
 function sendLiveThumbnail(score, statusStr, metrics) {
-  if (!isWsConnected || !ws || ws.readyState !== WebSocket.OPEN) return;
-
   offscreenCtx.drawImage(video, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
   const thumbnail = offscreenCanvas.toDataURL("image/jpeg", 0.45);
 
-  ws.send(JSON.stringify({
+  const payload = {
     type: "heartbeat",
     cam_id: camId,
     name: camName,
@@ -179,7 +197,24 @@ function sendLiveThumbnail(score, statusStr, metrics) {
     score: score,
     metrics: metrics,
     thumbnail: thumbnail
-  }));
+  };
+
+  // 1순위: WebSocket 연결되어 있으면 초고속 전송
+  if (isWsConnected && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  } else {
+    // 2순위: WebSocket 미연결 시 HTTP POST 폴링으로 전송 (호스팅/방화벽 대비)
+    fetch("/api/camera/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(res => {
+      if (res.ok) {
+        serverStatus.textContent = "관제 센터 연결됨 (HTTP LIVE)";
+        statusDot.className = "status-dot live";
+      }
+    }).catch(() => {});
+  }
 }
 
 // 5. 춤 감지 시 5초 증거 영상 및 근거 업로드

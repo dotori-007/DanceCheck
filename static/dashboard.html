@@ -28,6 +28,11 @@
         <span id="soundLabel">경보음 ON</span>
       </button>
 
+      <button id="btnExportAll" class="btn-ctrl" style="border-color: #10b981; color: #34d399;" title="모든 위반 사건 및 증거 영상 ZIP 다운로드">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span id="exportBtnLabel">증거 일괄 내보내기 (ZIP)</span>
+      </button>
+
       <button id="btnQrConnect" class="btn-ctrl" title="스마트폰 카메라 연결">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
         카메라 노드 추가 (QR)
@@ -175,8 +180,11 @@
           * 식품위생법 제44조 및 시행규칙 별표 17 (일반음식점 내 미인가 춤 행위 금지 준수 증빙)
         </span>
         <div style="display: flex; gap: 8px;">
+          <button id="btnDownloadJson" class="btn-ctrl" style="border-color: #3b82f6; color: #60a5fa;">
+            📋 판정 근거 JSON
+          </button>
           <a id="btnDownloadEvidence" href="#" download class="btn-ctrl" style="background: var(--accent); color: #fff; border: none;">
-            증거 영상 다운로드
+            🎥 증거 영상 다운로드
           </a>
         </div>
       </footer>
@@ -207,6 +215,8 @@
     </div>
   </div>
 
+  <!-- JSZip 라이브러리 (증거 비디오 + 메타데이터 클라이언트 측 즉시 ZIP 압축) -->
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <script src="/static/dashboard.js"></script>
 </body>
 </html>

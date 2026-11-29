@@ -7,6 +7,8 @@
 const activeCamCountText = document.getElementById("activeCamCountText");
 const btnSoundToggle = document.getElementById("btnSoundToggle");
 const soundLabel = document.getElementById("soundLabel");
+const btnExportAll = document.getElementById("btnExportAll");
+const exportBtnLabel = document.getElementById("exportBtnLabel");
 const btnQrConnect = document.getElementById("btnQrConnect");
 const btnPromptConnect = document.getElementById("btnPromptConnect");
 const btnSimulateAlert = document.getElementById("btnSimulateAlert");
@@ -34,6 +36,7 @@ const chkDynamic = document.getElementById("chkDynamic");
 const chkSustained = document.getElementById("chkSustained");
 const modalReasonsList = document.getElementById("modalReasonsList");
 const btnDownloadEvidence = document.getElementById("btnDownloadEvidence");
+const btnDownloadJson = document.getElementById("btnDownloadJson");
 
 // QR 모달
 const qrModal = document.getElementById("qrModal");
@@ -48,6 +51,8 @@ let soundEnabled = true;
 let audioCtx = null;
 const cameraMap = new Map(); // cam_id -> { element, lastSeen, data }
 let incidentsData = [];
+let currentSelectedIncident = null;
+const LOCAL_STORAGE_KEY = "dw_surveillance_incidents_cache";
 
 // 1. Web Audio 경보 사이렌 음향
 function playAlarmSound() {
@@ -227,8 +232,9 @@ function updateHeaderCameraCount() {
 function handleIncidentAlert(incident) {
   playAlarmSound();
 
-  // 목록 최상단 추가
+  // 목록 최상단 추가 및 로컬 캐시 동기화
   incidentsData.unshift(incident);
+  saveIncidentsToCache();
   renderIncidentsList();
 
   // 해당 카메라 카드 강조
@@ -276,6 +282,7 @@ function renderIncidentsList() {
 
 // 7. 증거 리포트 모달 열기 (Explainable Evidence Inspector)
 function openEvidenceModal(item) {
+  currentSelectedIncident = item;
   modalIncidentId.textContent = item.incident_id;
   modalTimestamp.textContent = item.timestamp;
   modalCamName.textContent = `${item.camera_id} (${item.camera_name})`;
@@ -333,19 +340,69 @@ function openEvidenceModal(item) {
 function closeEvidenceModal() {
   evidenceVideo.pause();
   evidenceVideo.src = "";
+  currentSelectedIncident = null;
   evidenceModal.classList.remove("active");
 }
 
-// 8. API 데이터 로드
+// 단일 사건 JSON 다운로드
+function downloadCurrentIncidentJson() {
+  if (!currentSelectedIncident) return;
+  const jsonStr = JSON.stringify(currentSelectedIncident, null, 2);
+  const blob = new Blob([jsonStr], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${currentSelectedIncident.incident_id}_Evidence_Report.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// 로컬스토리지 영구 캐시 동기화 (Render 슬립/재시작 대비)
+function saveIncidentsToCache() {
+  try {
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(incidentsData));
+  } catch (e) {}
+}
+
+function loadIncidentsFromCache() {
+  try {
+    const cached = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (cached) {
+      return JSON.parse(cached);
+    }
+  } catch (e) {}
+  return [];
+}
+
+// 8. API 데이터 로드 & 로컬 캐시 병합
 async function fetchIncidents() {
+  const cached = loadIncidentsFromCache();
   try {
     const res = await fetch("/api/incidents?limit=50");
     if (res.ok) {
-      incidentsData = await res.json();
+      const serverData = await res.json();
+      // 서버 데이터와 로컬 캐시 병합 (중복 incident_id 제거)
+      const map = new Map();
+      serverData.forEach(item => map.set(item.incident_id, item));
+      cached.forEach(item => {
+        if (!map.has(item.incident_id)) {
+          map.set(item.incident_id, item);
+        }
+      });
+      incidentsData = Array.from(map.values()).sort((a, b) => {
+        return (b.timestamp || "").localeCompare(a.timestamp || "");
+      });
+      saveIncidentsToCache();
       renderIncidentsList();
+      return;
     }
   } catch (err) {
-    console.error("사건 기록 조회 실패:", err);
+    console.warn("서버 사건 목록 조회 실패, 로컬 캐시 사용:", err);
+  }
+
+  if (cached.length > 0) {
+    incidentsData = cached;
+    renderIncidentsList();
   }
 }
 
@@ -353,10 +410,88 @@ async function clearAllIncidents() {
   if (!confirm("모든 사건 기록 및 저장된 증거 영상을 초기화하시겠습니까?")) return;
   try {
     await fetch("/api/incidents", { method: "DELETE" });
-    incidentsData = [];
-    renderIncidentsList();
+  } catch (err) {}
+  incidentsData = [];
+  localStorage.removeItem(LOCAL_STORAGE_KEY);
+  renderIncidentsList();
+}
+
+// 9. 전체 사건 및 비디오 일괄 ZIP 내보내기 (Export All Evidence)
+async function exportAllEvidenceZip() {
+  if (incidentsData.length === 0) {
+    alert("내보낼 춤 적발 기록이 없습니다.");
+    return;
+  }
+
+  if (typeof JSZip === "undefined") {
+    // JSZip 로드 실패 시 순수 JSON 다운로드로 fallback
+    const jsonBlob = new Blob([JSON.stringify(incidentsData, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(jsonBlob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `DanceWatch_Surveillance_Report_${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    return;
+  }
+
+  const origText = exportBtnLabel.textContent;
+  btnExportAll.disabled = true;
+
+  try {
+    const zip = new JSZip();
+    const folder = zip.folder("evidence_videos");
+
+    // 1. 전체 판정 메타데이터 JSON
+    const reportData = {
+      export_date: new Date().toLocaleString("ko-KR"),
+      total_incidents: incidentsData.length,
+      incidents: incidentsData
+    };
+    zip.file("DanceWatch_Surveillance_Report.json", JSON.stringify(reportData, null, 2));
+
+    // 2. 비디오 파일 수집
+    let successCount = 0;
+    for (let i = 0; i < incidentsData.length; i++) {
+      const item = incidentsData[i];
+      exportBtnLabel.textContent = `영상 수집 중 (${i + 1}/${incidentsData.length})...`;
+
+      if (item.video_url) {
+        try {
+          const res = await fetch(item.video_url);
+          if (res.ok) {
+            const blob = await res.blob();
+            folder.file(`${item.incident_id}_${item.camera_id}.webm`, blob);
+            successCount++;
+          }
+        } catch (e) {
+          console.warn("비디오 다운로드 스킵:", item.incident_id, e);
+        }
+      }
+    }
+
+    exportBtnLabel.textContent = "ZIP 압축 생성 중...";
+    const content = await zip.generateAsync({ type: "blob" });
+
+    const timestamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    const downloadUrl = URL.createObjectURL(content);
+    const a = document.createElement("a");
+    a.href = downloadUrl;
+    a.download = `DanceWatch_Evidence_Archive_${timestamp}.zip`;
+    a.click();
+    URL.revokeObjectURL(downloadUrl);
+
+    exportBtnLabel.textContent = "✓ 내보내기 완료!";
+    setTimeout(() => {
+      exportBtnLabel.textContent = origText;
+      btnExportAll.disabled = false;
+    }, 2500);
+
   } catch (err) {
-    alert("초기화 실패: " + err.message);
+    console.error("일괄 내보내기 실패:", err);
+    alert("내보내기 중 오류가 발생했습니다: " + err.message);
+    exportBtnLabel.textContent = origText;
+    btnExportAll.disabled = false;
   }
 }
 
@@ -455,6 +590,8 @@ btnCopyUrl.addEventListener("click", () => {
 
 btnSimulateAlert.addEventListener("click", triggerDemoSimulation);
 btnClearData.addEventListener("click", clearAllIncidents);
+btnExportAll.addEventListener("click", exportAllEvidenceZip);
+btnDownloadJson.addEventListener("click", downloadCurrentIncidentJson);
 
 btnCloseModal.addEventListener("click", closeEvidenceModal);
 evidenceModal.addEventListener("click", (e) => {

@@ -9,7 +9,7 @@ import ipaddress
 from typing import List, Optional, Dict, Any, Set
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -196,20 +196,88 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- 네트워크 정보 API (대시보드가 올바른 휴대폰 접속 IP 획득) ---
+class CameraHeartbeat(BaseModel):
+    cam_id: str
+    name: Optional[str] = "카메라"
+    status: str = "idle"
+    score: float = 0.0
+    metrics: Dict[str, Any] = {}
+    thumbnail: Optional[str] = None
+
+# --- HTTP 폴링 Fallback API (WSS 사설 인증서 차단 환경 대응) ---
+@app.post("/api/camera/heartbeat")
+async def camera_heartbeat_http(hb: CameraHeartbeat):
+    """WebSocket 연결이 차단된 모바일 브라우저를 위한 HTTP POST 하트비트"""
+    await surveillance_manager.register_or_update_camera(
+        cam_id=hb.cam_id,
+        name=hb.name or "카메라",
+        ws=None,
+        status_str=hb.status,
+        score=hb.score,
+        metrics=hb.metrics,
+        thumbnail=hb.thumbnail
+    )
+    return {"success": True}
+
+@app.get("/api/camera/nodes")
+async def get_camera_nodes():
+    """관제 대시보드용 카메라 노드 전체 목록 (HTTP 폴링 지원)"""
+    async with surveillance_manager._lock:
+        return list(surveillance_manager.cameras.values())
+
+# --- 네트워크 정보 API (대시보드가 올바른 휴대폰 접속 URL 획득) ---
 @app.get("/api/network-info")
-async def get_network_info():
+async def get_network_info(request: Request):
+    host = request.headers.get("host", "localhost:8000")
+    # Render 또는 클라우드 환경 감지
+    forwarded_proto = request.headers.get("x-forwarded-proto")
+    if forwarded_proto:
+        proto = forwarded_proto
+    elif "onrender.com" in host or (os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE)):
+        proto = "https"
+    else:
+        proto = "http"
+
     ip = get_local_ip()
-    is_https = os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE)
-    proto = "https" if is_https else "http"
     port = int(os.environ.get("PORT", 8000))
+
+    # 호스트가 로컬 IP나 localhost가 아니고 Render 등 공인 도메인인 경우
+    if "onrender.com" in host or not ("127.0.0.1" in host or "localhost" in host or ip in host):
+        camera_url = f"{proto}://{host}/camera"
+        dashboard_url = f"{proto}://{host}/dashboard"
+    else:
+        camera_url = f"{proto}://{ip}:{port}/camera"
+        dashboard_url = f"{proto}://localhost:{port}/dashboard"
+
     return {
         "local_ip": ip,
         "port": port,
         "protocol": proto,
-        "camera_url": f"{proto}://{ip}:{port}/camera",
-        "dashboard_url": f"{proto}://localhost:{port}/dashboard"
+        "host": host,
+        "camera_url": camera_url,
+        "dashboard_url": dashboard_url
     }
+
+# --- 사건 기록 일괄 JSON 내보내기 API ---
+@app.get("/api/incidents/export")
+async def export_incidents():
+    """저장된 모든 위반 사건 및 판정 근거 메타데이터 JSON 내보내기"""
+    async with incident_lock:
+        records = []
+        if os.path.exists(INCIDENTS_FILE_PATH):
+            try:
+                with open(INCIDENTS_FILE_PATH, "r", encoding="utf-8") as f:
+                    records = json.load(f)
+            except Exception:
+                records = []
+        
+        filename = f"DanceWatch_Incidents_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        return JSONResponse(
+            content=records,
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}"
+            }
+        )
 
 # --- 시스템 헬스체크 ---
 @app.get("/api/health")
