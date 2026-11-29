@@ -326,15 +326,26 @@ async function loop() {
   if (!isLoopRunning) return;
 
   if (video.readyState >= 2 && poseEngine && poseEngine.isReady) {
+   try {
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+    }
+
     const timestamp = performance.now();
-    await poseEngine.processVideoFrame(video, timestamp);
+    const result = poseEngine.processFrame(video, timestamp);
+    if (!result) {
+      requestAnimationFrame(loop);
+      return;
+    }
 
     // 스켈레톤 렌더링
-    poseEngine.drawResults(canvas, ctx);
+    poseEngine.drawLandmarks(ctx, result.allLandmarks, canvas.width, canvas.height);
+    canvas.style.transform = facingMode === "user" ? "scaleX(-1)" : "none";
 
     // 엔진 메트릭
-    const wm = poseEngine.windowMetrics;
-    const metrics = poseEngine.metrics;
+    const wm = result.windowMetrics;
+    const metrics = result.metrics;
     const score = Math.round(wm.avg_score);
 
     // UI 게이지 갱신
@@ -343,7 +354,7 @@ async function loop() {
     fpsDisplay.textContent = Math.round(poseEngine.currentFps || 0);
 
     let statusStr = "idle";
-    if (wm.is_dancing && score >= 50) {
+    if (wm.is_dancing) {
       statusStr = "dancing";
       verdictBadge.textContent = "⚠️ 춤 동작 감지됨";
       verdictBadge.style.color = "var(--danger)";
@@ -351,16 +362,12 @@ async function loop() {
 
       // 춤 감지 시 증거 패키징 및 전송
       triggerIncidentReport(metrics, wm);
-    } else if (score >= 26) {
-      statusStr = "casual";
-      verdictBadge.textContent = "일반 움직임 (정상)";
-      verdictBadge.style.color = "var(--amber)";
-      meterFill.className = "meter-fill warn";
     } else {
-      statusStr = "idle";
-      verdictBadge.textContent = "관제 모니터링 중";
-      verdictBadge.style.color = "var(--text)";
-      meterFill.className = "meter-fill";
+      statusStr = score >= 26 ? "casual" : "idle";
+      // 엔진의 판정 문구를 그대로 노출 (예: "전신 인식 필요 (뒤로 물러서주세요)")
+      verdictBadge.textContent = wm.verdict_text || "관제 모니터링 중";
+      verdictBadge.style.color = score >= 26 ? "var(--amber)" : "var(--text)";
+      meterFill.className = score >= 26 ? "meter-fill warn" : "meter-fill";
     }
 
     // 하트비트 전송용 캐시 상태 갱신
@@ -369,8 +376,13 @@ async function loop() {
     currentCamState.metrics = {
       energy: wm.avg_energy,
       person_count: metrics.person_count,
-      bpm: metrics.bpm_estimate
+      bpm: metrics.bpm_estimate,
+      verdict: wm.verdict_text
     };
+   } catch (err) {
+    // 한 프레임 오류로 분석 루프 전체가 멈추지 않도록 보호
+    console.error("분석 루프 오류:", err);
+   }
   }
 
   requestAnimationFrame(loop);
@@ -408,7 +420,14 @@ btnSaveConfig.addEventListener("click", () => {
 async function init() {
   serverStatus.textContent = "AI 모델 로딩 중...";
   poseEngine = new PoseEngine();
-  await poseEngine.initialize();
+  try {
+    await poseEngine.initialize();
+  } catch (err) {
+    // 모델 로딩 실패해도 카메라/관제 연결은 유지하고, 원인을 화면에 표시
+    verdictBadge.textContent = "⚠️ AI 모델 로딩 실패 (새로고침 필요)";
+    verdictBadge.style.color = "var(--danger)";
+    currentCamState.metrics = { verdict: "AI 모델 로딩 실패" };
+  }
 
   serverStatus.textContent = "카메라 초기화 중...";
   await startCamera();
