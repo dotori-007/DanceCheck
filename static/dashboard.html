@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DanceWatch - 음식점 춤 행위 다채널 통합 관제 센터</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+  <link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+
+  <!-- 상단 관제실 헤더 -->
+  <header class="hub-header">
+    <div class="brand-section">
+      <span class="brand-badge">SURVEILLANCE NOC</span>
+      <h1 class="brand-title">
+        DanceWatch 음식점 관제 센터
+      </h1>
+      <div class="live-indicator">
+        <span class="indicator-dot"></span>
+        <span id="activeCamCountText">0대 카메라 감시 중</span>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <button id="btnSoundToggle" class="btn-ctrl active-sound" title="경보음 토글">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        <span id="soundLabel">경보음 ON</span>
+      </button>
+
+      <button id="btnQrConnect" class="btn-ctrl" title="스마트폰 카메라 연결">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+        카메라 노드 추가 (QR)
+      </button>
+
+      <button id="btnSimulateAlert" class="btn-ctrl" style="border-color: #3b82f6; color: #60a5fa;" title="발표 시연용 가상 춤 이벤트">
+        ⚡ 시연용 경보 테스트
+      </button>
+
+      <button id="btnClearData" class="btn-ctrl" title="사건 내역 초기화">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+        리셋
+      </button>
+    </div>
+  </header>
+
+  <!-- 메인 관제 작업공간 -->
+  <main class="hub-main">
+    <!-- 좌측: CCTV 라이브 그리드 -->
+    <section class="grid-section">
+      <div class="section-bar">
+        <h2 class="section-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+          다채널 CCTV 실시간 모니터
+        </h2>
+        <span style="font-size: 12px; color: var(--text-muted);">
+          엣지 AI 포즈 분석 (30fps)
+        </span>
+      </div>
+
+      <div id="cctvGrid" class="cctv-grid">
+        <!-- 카메라가 없을 때 표시되는 빈 상태 카드 -->
+        <div id="emptyCamsPrompt" class="empty-cameras">
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#8492a6" stroke-width="1.5"><rect x="2" y="2" width="20" height="20" rx="5" ry="5"/><path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/><line x1="17.5" y1="6.5" x2="17.51" y2="6.5"/></svg>
+          <h3>연결된 모바일 카메라가 없습니다</h3>
+          <p>
+            상단의 <strong>[카메라 노드 추가 (QR)]</strong> 버튼을 클릭하여 스마트폰으로 QR 코드를 스캔하거나, 
+            동일 Wi-Fi 대역에서 스마트폰 브라우저로 <code>/camera</code> 에 접속하세요.
+          </p>
+          <button id="btnPromptConnect" class="btn-ctrl" style="background: var(--accent); color: #fff; border: none; padding: 10px 18px;">
+            스마트폰 카메라 연결하기
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 우측: 위반 사건 타임라인 피드 -->
+    <aside class="incidents-section">
+      <div class="incidents-header">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h2 style="font-size: 14px; font-weight: 700;">춤 행위 적발 내역</h2>
+          <span id="incidentTotalCount" class="incidents-count-badge">0건</span>
+        </div>
+        <span style="font-size: 11px; color: var(--text-muted);">실시간 수집</span>
+      </div>
+
+      <div id="incidentsList" class="incidents-list">
+        <!-- 사건 목록 동적 추가 -->
+      </div>
+    </aside>
+  </main>
+
+  <!-- 증거 리포트 모달 (Explainable Evidence Inspector) -->
+  <div id="evidenceModal" class="modal-overlay">
+    <div class="inspector-modal">
+      <header class="inspector-header">
+        <div class="inspector-title-group">
+          <h2>
+            <span style="color: var(--danger);">🚨 춤 행위 적발 증거 보고서</span>
+            <span id="modalIncidentId" style="font-size: 12px; font-weight: normal; color: var(--text-muted); font-family: monospace;">INC-0000</span>
+          </h2>
+        </div>
+        <button id="btnCloseModal" class="btn-ctrl" style="padding: 6px 12px;">✕ 닫기</button>
+      </header>
+
+      <div class="inspector-body">
+        <!-- 좌측: 녹화된 증거 비디오 -->
+        <div class="video-preview-col">
+          <div class="evidence-video-wrap">
+            <video id="evidenceVideo" controls autoplay loop playsinline></video>
+          </div>
+          <div style="font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between;">
+            <span>촬영 시점: <strong id="modalTimestamp" style="color: #fff;">-</strong></span>
+            <span>채널: <strong id="modalCamName" style="color: #fff;">-</strong></span>
+          </div>
+        </div>
+
+        <!-- 우측: 정량 판정 근거 (XAI) -->
+        <div class="evidence-metrics-col">
+          <div class="metric-summary-box">
+            <div class="metric-cell">
+              <span class="lbl">최종 댄스 판정 점수</span>
+              <span id="modalScoreVal" class="val highlight">0 / 100</span>
+            </div>
+            <div class="metric-cell">
+              <span class="lbl">판정 신뢰도</span>
+              <span id="modalConfVal" class="val">0%</span>
+            </div>
+            <div class="metric-cell">
+              <span class="lbl">추정 리듬 주기 (BPM)</span>
+              <span id="modalBpmVal" class="val">- BPM</span>
+            </div>
+            <div class="metric-cell">
+              <span class="lbl">분석 지속 시간</span>
+              <span id="modalDurationVal" class="val">5.0초</span>
+            </div>
+          </div>
+
+          <!-- 체크리스트 만족 여부 -->
+          <div class="checklist-group">
+            <div class="checklist-item">
+              <span>1. 신체 전신/골반 코어 인식</span>
+              <span id="chkBody" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
+            </div>
+            <div class="checklist-item">
+              <span>2. 12개 주요 관절 가속도 임계치(50점) 돌파</span>
+              <span id="chkMove" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
+            </div>
+            <div class="checklist-item">
+              <span>3. 수직 바운스 리듬 주기성 (65% 이상)</span>
+              <span id="chkRhythm" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
+            </div>
+            <div class="checklist-item">
+              <span>4. 사지 가동 범위 (ROM 상체폭 1.4배 초과)</span>
+              <span id="chkDynamic" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
+            </div>
+            <div class="checklist-item">
+              <span>5. 3.0초 롤링 윈도우 연속 춤 상태 유지</span>
+              <span id="chkSustained" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
+            </div>
+          </div>
+
+          <!-- 객관적 적발 근거 목록 -->
+          <div class="reasons-list">
+            <h4>📋 판정 알고리즘 채택 사유 (Explainable Proof)</h4>
+            <ul id="modalReasonsList">
+              <!-- 동적 목록 -->
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <footer class="inspector-footer">
+        <span style="font-size: 11px; color: var(--text-muted);">
+          * 식품위생법 제44조 및 시행규칙 별표 17 (일반음식점 내 미인가 춤 행위 금지 준수 증빙)
+        </span>
+        <div style="display: flex; gap: 8px;">
+          <a id="btnDownloadEvidence" href="#" download class="btn-ctrl" style="background: var(--accent); color: #fff; border: none;">
+            증거 영상 다운로드
+          </a>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- QR 코드 모달 -->
+  <div id="qrModal" class="modal-overlay">
+    <div class="inspector-modal" style="max-width: 420px;">
+      <header class="inspector-header">
+        <h3 style="font-size: 16px; font-weight: 700;">스마트폰 카메라 연결</h3>
+        <button id="btnCloseQrModal" class="btn-ctrl" style="padding: 4px 10px;">✕</button>
+      </header>
+      <div class="qr-modal-body">
+        <p style="font-size: 13px; color: var(--text-muted);">
+          스마트폰 카메라 앱으로 아래 QR을 스캔하면 앱 설치 없이 즉시 관제 카메라 노드로 등록됩니다.
+        </p>
+        <div class="qr-box">
+          <img id="qrImage" src="" alt="Camera Connect QR Code">
+        </div>
+        <div style="width: 100%; display: flex; flex-direction: column; gap: 8px;">
+          <input id="inputCamUrl" type="text" readonly style="width: 100%; padding: 8px 12px; background: #090b10; border: 1px solid var(--border-subtle); color: #fff; border-radius: 8px; font-size: 12px; font-family: monospace;">
+          <button id="btnCopyUrl" class="btn-ctrl" style="width: 100%; justify-content: center;">
+            접속 URL 복사
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/dashboard.js"></script>
+</body>
+</html>

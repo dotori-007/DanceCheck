@@ -9,3 +9,5 @@ ENV/
 .vscode/
 *.swp
 *.DS_Store
+static/incidents/*
+!static/incidents/.gitkeep

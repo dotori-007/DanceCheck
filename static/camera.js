@@ -1,0 +1,370 @@
+/**
+ * DanceWatch - camera.js
+ * 스마트폰 카메라 엣지 AI 노드 클라이언트
+ * 
+ * 기능:
+ * 1. 온디바이스 MediaPipe 포즈 인식 및 3초 롤링 윈도우 판정 (poseEngine.js)
+ * 2. 관제 센터 WebSocket 연결 및 1초 주기 라이브 썸네일/상태 하트비트 전송
+ * 3. 최근 5초 비디오 순환 버퍼링 (MediaRecorder)
+ * 4. 춤 감지 시 백엔드 /api/incidents 로 증거 영상 및 정량 근거 지표 자동 업로드
+ */
+
+import { PoseEngine } from "./poseEngine.js";
+
+// DOM 요소
+const video = document.getElementById("webcam");
+const canvas = document.getElementById("outputCanvas");
+const ctx = canvas.getContext("2d");
+const statusDot = document.getElementById("statusDot");
+const camNameDisplay = document.getElementById("camNameDisplay");
+const serverStatus = document.getElementById("serverStatus");
+const btnFlip = document.getElementById("btnFlip");
+const btnSettings = document.getElementById("btnSettings");
+const verdictBadge = document.getElementById("verdictBadge");
+const scoreText = document.getElementById("scoreText");
+const meterFill = document.getElementById("meterFill");
+const fpsDisplay = document.getElementById("fpsDisplay");
+const alertBanner = document.getElementById("alertBanner");
+const configModal = document.getElementById("configModal");
+const inputCamId = document.getElementById("inputCamId");
+const inputCamName = document.getElementById("inputCamName");
+const btnSaveConfig = document.getElementById("btnSaveConfig");
+
+// 카메라 설정 및 상태
+const urlParams = new URLSearchParams(window.location.search);
+let camId = urlParams.get("cam") || localStorage.getItem("dw_cam_id") || `CAM-${Math.floor(10 + Math.random() * 90)}`;
+let camName = urlParams.get("name") || localStorage.getItem("dw_cam_name") || "홀 중앙";
+let facingMode = "environment"; // 음식점 관제는 후면 카메라가 기본
+let stream = null;
+let ws = null;
+let isWsConnected = false;
+let poseEngine = null;
+let isLoopRunning = false;
+
+// 순환 비디오 레코더 (Ring Buffer for Evidence)
+let mediaRecorder = null;
+const ringBuffer = []; // { blob, timestamp }
+const MAX_BUFFER_DURATION_MS = 6000; // 최근 6초 분량 유지
+let lastIncidentUploadTime = 0;
+const INCIDENT_COOLDOWN_MS = 10000; // 동일 사건 중복 업로드 방지 쿨다운 (10초)
+
+// 썸네일 전송 타이머
+let lastThumbnailTime = 0;
+const THUMBNAIL_INTERVAL_MS = 1000;
+const offscreenCanvas = document.createElement("canvas");
+offscreenCanvas.width = 240;
+offscreenCanvas.height = 135;
+const offscreenCtx = offscreenCanvas.getContext("2d");
+
+// UI 초기 반영
+function updateCamLabel() {
+  camNameDisplay.textContent = `${camId} (${camName})`;
+  inputCamId.value = camId;
+  inputCamName.value = camName;
+}
+updateCamLabel();
+
+// 1. 카메라 스트림 시작
+async function startCamera() {
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+  }
+
+  const constraints = {
+    audio: false,
+    video: {
+      facingMode: facingMode,
+      width: { ideal: 1280 },
+      height: { ideal: 720 }
+    }
+  };
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    video.srcObject = stream;
+    await new Promise(resolve => {
+      video.onloadedmetadata = () => resolve();
+    });
+    await video.play();
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    video.classList.toggle("mirrored", facingMode === "user");
+
+    initMediaRecorder();
+  } catch (err) {
+    console.error("카메라 권한 획득 실패:", err);
+    alert("카메라를 시작할 수 없습니다: " + err.message);
+  }
+}
+
+// 2. 비디오 순환 버퍼 초기화 (최근 5~6초 상시 녹화)
+function initMediaRecorder() {
+  if (!stream) return;
+  ringBuffer.length = 0;
+
+  let mimeType = "video/webm";
+  if (!MediaRecorder.isTypeSupported("video/webm")) {
+    if (MediaRecorder.isTypeSupported("video/mp4")) {
+      mimeType = "video/mp4";
+    }
+  }
+
+  try {
+    mediaRecorder = new MediaRecorder(stream, {
+      mimeType,
+      videoBitsPerSecond: 1200000
+    });
+
+    mediaRecorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        const now = Date.now();
+        ringBuffer.push({ blob: event.data, time: now });
+
+        // 최근 6초 이상 된 오래된 청크 제거
+        const cutoff = now - MAX_BUFFER_DURATION_MS;
+        while (ringBuffer.length > 0 && ringBuffer[0].time < cutoff) {
+          ringBuffer.shift();
+        }
+      }
+    };
+
+    // 1초 단위로 청크 분할 슬라이스 생성
+    mediaRecorder.start(1000);
+  } catch (err) {
+    console.warn("MediaRecorder 초기화 실패 (증거 영상 녹화 불가 환경):", err);
+  }
+}
+
+// 3. 관제 센터 WebSocket 연결
+function connectSurveillanceWebSocket() {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${protocol}//${window.location.host}/ws/surveillance?role=camera&cam_id=${encodeURIComponent(camId)}&name=${encodeURIComponent(camName)}`;
+
+  serverStatus.textContent = "서버 연결 시도 중...";
+  ws = new WebSocket(wsUrl);
+
+  ws.onopen = () => {
+    isWsConnected = true;
+    serverStatus.textContent = "관제 센터 연결됨 (LIVE)";
+    statusDot.className = "status-dot live";
+  };
+
+  ws.onclose = () => {
+    isWsConnected = false;
+    serverStatus.textContent = "서버 연결 끊김 (재연결 중...)";
+    statusDot.className = "status-dot";
+    setTimeout(connectSurveillanceWebSocket, 3000);
+  };
+
+  ws.onerror = (err) => {
+    console.error("WebSocket 오류:", err);
+    ws.close();
+  };
+}
+
+// 4. 썸네일 캡처 및 WebSocket 전송
+function sendLiveThumbnail(score, statusStr, metrics) {
+  if (!isWsConnected || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+  offscreenCtx.drawImage(video, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+  const thumbnail = offscreenCanvas.toDataURL("image/jpeg", 0.45);
+
+  ws.send(JSON.stringify({
+    type: "heartbeat",
+    cam_id: camId,
+    name: camName,
+    status: statusStr,
+    score: score,
+    metrics: metrics,
+    thumbnail: thumbnail
+  }));
+}
+
+// 5. 춤 감지 시 5초 증거 영상 및 근거 업로드
+async function triggerIncidentReport(metrics, windowMetrics) {
+  const now = Date.now();
+  if (now - lastIncidentUploadTime < INCIDENT_COOLDOWN_MS) {
+    return; // 쿨다운 중
+  }
+  lastIncidentUploadTime = now;
+
+  // 배너 표시
+  alertBanner.style.display = "block";
+  statusDot.className = "status-dot danger";
+
+  setTimeout(() => {
+    alertBanner.style.display = "none";
+    if (isWsConnected) statusDot.className = "status-dot live";
+  }, 4000);
+
+  // 링 버퍼에서 비디오 블롭 합성
+  if (ringBuffer.length === 0) {
+    console.warn("녹화 버퍼가 비어있음");
+    return;
+  }
+
+  const chunks = ringBuffer.map(item => item.blob);
+  const mimeType = chunks[0]?.type || "video/webm";
+  const videoBlob = new Blob(chunks, { type: mimeType });
+
+  // 법적/객관적 판정 근거 5종 구성
+  const reasons = [];
+  if (windowMetrics.avg_score >= 50) {
+    reasons.push(`운동 에너지 지표 ${Math.round(windowMetrics.avg_score)}점 (임계치 50점 이상 돌파)`);
+  }
+  if (windowMetrics.rates.rhythm >= 50) {
+    const bpm = metrics.bpm_estimate ? `${metrics.bpm_estimate} BPM` : "음악 비트 주기성";
+    reasons.push(`리듬 바운스 주기성 충족 (${bpm}, 신뢰도 ${Math.round(windowMetrics.rates.rhythm)}%)`);
+  }
+  if (windowMetrics.rates.dynamic >= 50) {
+    reasons.push(`사지 가동 범위(ROM) 상체 폭 대비 1.4배 초과 활성 동작`);
+  }
+  if (windowMetrics.rates.sustained >= 60) {
+    reasons.push(`최근 3.0초 롤링 윈도우 내 연속적인 춤 동작 유지`);
+  }
+  reasons.push("골반 대비 사지 상대 변위(Anti-Shake) 필터 통과 (카메라 흔들림 배제)");
+
+  const metadata = {
+    incident_id: `INC-${camId}-${Date.now().toString().slice(-6)}`,
+    camera_id: camId,
+    camera_name: camName,
+    timestamp: new Date().toLocaleString("ko-KR"),
+    dance_score: windowMetrics.avg_score,
+    confidence: windowMetrics.avg_score,
+    checklist: {
+      is_body_detected: windowMetrics.rates.body >= 50,
+      is_moving: windowMetrics.rates.moving >= 50,
+      is_rhythmic: windowMetrics.rates.rhythm >= 50,
+      is_dynamic: windowMetrics.rates.dynamic >= 50,
+      is_sustained: windowMetrics.rates.sustained >= 50
+    },
+    metrics: {
+      energy_level: windowMetrics.avg_energy,
+      bpm_estimate: metrics.bpm_estimate,
+      periodicity_score: metrics.periodicity_score,
+      analysis_duration_sec: 5.0,
+      person_count: metrics.person_count || 1
+    },
+    reasons: reasons,
+    user_agent: navigator.userAgent
+  };
+
+  const formData = new FormData();
+  formData.append("video", videoBlob, `${metadata.incident_id}.webm`);
+  formData.append("metadata", JSON.stringify(metadata));
+
+  try {
+    const res = await fetch("/api/incidents", {
+      method: "POST",
+      body: formData
+    });
+    const result = await res.json();
+    console.log("위반 사건 및 증거 영상 보고 완료:", result);
+  } catch (err) {
+    console.error("증거 업로드 실패:", err);
+  }
+}
+
+// 6. 메인 비전 분석 루프
+async function loop() {
+  if (!isLoopRunning) return;
+
+  if (video.readyState >= 2 && poseEngine && poseEngine.isReady) {
+    const timestamp = performance.now();
+    await poseEngine.processVideoFrame(video, timestamp);
+
+    // 스켈레톤 렌더링
+    poseEngine.drawResults(canvas, ctx);
+
+    // 엔진 메트릭
+    const wm = poseEngine.windowMetrics;
+    const metrics = poseEngine.metrics;
+    const score = Math.round(wm.avg_score);
+
+    // UI 게이지 갱신
+    scoreText.textContent = `${score} / 100`;
+    meterFill.style.width = `${Math.min(100, score)}%`;
+    fpsDisplay.textContent = Math.round(poseEngine.currentFps || 0);
+
+    let statusStr = "idle";
+    if (wm.is_dancing && score >= 50) {
+      statusStr = "dancing";
+      verdictBadge.textContent = "⚠️ 춤 동작 감지됨";
+      verdictBadge.style.color = "var(--danger)";
+      meterFill.className = "meter-fill danger";
+
+      // 춤 감지 시 증거 패키징 및 전송
+      triggerIncidentReport(metrics, wm);
+    } else if (score >= 26) {
+      statusStr = "casual";
+      verdictBadge.textContent = "일반 움직임 (정상)";
+      verdictBadge.style.color = "var(--amber)";
+      meterFill.className = "meter-fill warn";
+    } else {
+      statusStr = "idle";
+      verdictBadge.textContent = "관제 모니터링 중";
+      verdictBadge.style.color = "var(--text)";
+      meterFill.className = "meter-fill";
+    }
+
+    // 1초마다 관제 센터로 썸네일 및 하트비트 전송
+    const now = performance.now();
+    if (now - lastThumbnailTime >= THUMBNAIL_INTERVAL_MS) {
+      lastThumbnailTime = now;
+      sendLiveThumbnail(score, statusStr, {
+        energy: wm.avg_energy,
+        person_count: metrics.person_count,
+        bpm: metrics.bpm_estimate
+      });
+    }
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// 7. 컨트롤 이벤트
+btnFlip.addEventListener("click", async () => {
+  facingMode = (facingMode === "user") ? "environment" : "user";
+  await startCamera();
+});
+
+btnSettings.addEventListener("click", () => {
+  configModal.classList.add("active");
+});
+
+btnSaveConfig.addEventListener("click", () => {
+  const newId = inputCamId.value.trim();
+  const newName = inputCamName.value.trim();
+  if (newId) {
+    camId = newId;
+    localStorage.setItem("dw_cam_id", camId);
+  }
+  if (newName) {
+    camName = newName;
+    localStorage.setItem("dw_cam_name", camName);
+  }
+  updateCamLabel();
+  configModal.classList.remove("active");
+
+  // 웹소켓 재접속하여 이름 갱신
+  if (ws) ws.close();
+});
+
+// 초기 기동
+async function init() {
+  serverStatus.textContent = "AI 모델 로딩 중...";
+  poseEngine = new PoseEngine();
+  await poseEngine.initialize();
+
+  serverStatus.textContent = "카메라 초기화 중...";
+  await startCamera();
+
+  connectSurveillanceWebSocket();
+
+  isLoopRunning = true;
+  requestAnimationFrame(loop);
+}
+
+window.addEventListener("DOMContentLoaded", init);

@@ -1,74 +1,86 @@
-# ⚡ DanceCheck
+# ⚡ DanceCheck & DanceWatch
 
-> **모바일 웹(iOS Safari / Android Chrome) 실시간 댄스 분석 및 객관적 판정 Hi-Fi 프로토타입 웹 애플리케이션**
+> **음식점 내 춤 행위 다채널 실시간 관제 및 객관적 증거 수집 솔루션 (PoC Presentation Demo)**  
+> 메인 관제 컴퓨터 1대와 스마트폰 여러 대를 무선 연동하여 실시간 춤 행위를 감시하고, 5초 증거 영상 및 공학적 판정 근거(XAI)를 자동 수집·보고합니다.
 
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](#)
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI_Surveillance-009688?logo=fastapi&logoColor=white)](#)
 [![MediaPipe](https://img.shields.io/badge/Vision_AI-MediaPipe_Pose_Lite-00f0ff)](#)
-[![Vanilla JS](https://img.shields.io/badge/Frontend-Buildless_Vanilla_JS-F7DF1E?logo=javascript&logoColor=black)](#)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![WebSocket](https://img.shields.io/badge/Realtime-WebSocket_Hub-4E5D94)](#)
+[![Buildless](https://img.shields.io/badge/Frontend-Buildless_Vanilla_JS-F7DF1E?logo=javascript&logoColor=black)](#)
 
 ---
 
-## 🎯 프로젝트 개요
-스마트폰 카메라를 통해 사용자의 전신 움직임을 실시간 분석하고, 사전에 정의된 객관적인 5대 체크리스트 기준에 따라 **'춤 여부(Dancing vs Non-Dancing)'**를 실시간 및 세션 단위로 판정하여 서버의 `logs.json`에 기록하는 초경량 웹 앱입니다.
+## 🎯 시스템 개요
+
+식품위생법 제44조 및 시행규칙 별표 17(일반음식점 내 미인가 춤 행위 금지 준수)에 의거하여, 손님의 우발적 춤 행위를 조기 감지하고 **"어떤 객관적 근거로 춤을 췄는지"**에 대한 영상 및 물리량 데이터를 남기는 발표 시연용 관제 시스템입니다.
+
+### 🏛️ 핵심 아키텍처
+1. **중앙 관제 대시보드 (`/dashboard` or `/admin`)**:
+   - 메인 컴퓨터 1번에서 실행되는 전문 보안 관제 센터(NOC) UI.
+   - 다채널 CCTV 모니터 그리드 (스마트폰 카메라들이 1fps 라이브 썸네일로 실시간 표시).
+   - 춤 감지 시 오디오 사이렌 경보 + 해당 카메라 빨간색 점멸.
+   - **Explainable Evidence Inspector (증거 리포트 모달)**: 적발 당시 5초 영상 재생 및 5대 판정 근거 지표/리포트 다운로드.
+2. **모바일 카메라 노드 (`/camera` or `/cam`)**:
+   - 별도 앱 설치 없이 스마트폰 브라우저로 접속 (QR 코드 스캔 접속 지원).
+   - 온디바이스 MediaPipe Pose AI로 30fps 포즈 추론 및 3초 롤링 윈도우 판정.
+   - 최근 5초 비디오를 순환 버퍼(Ring Buffer)에 상시 보관하다가, 춤 감지 시 자동으로 증거 영상과 XAI 메트릭을 서버로 업로드 (`POST /api/incidents`).
 
 ---
 
-## 🏗️ 핵심 아키텍처 및 제약 사항
+## 📋 춤 판정의 5대 객관적 근거 (Explainable Proof)
 
-1. **100% 클라이언트 연산 (Client-Side AI):**
-   - 무거운 AI 추론을 서버에서 하지 않고, 모바일 브라우저의 WebGL/GPU 가속을 활용해 `@mediapipe/tasks-vision`의 `pose_landmarker_lite` 모델로 100% 처리합니다.
-2. **초경량 백엔드 (Server Spec: RAM 1GB / CPU 150% 최적화):**
-   - 별도 RDBMS/NoSQL 없이 Python 표준 `json` 모듈과 `asyncio.Lock`을 사용해 파일 동시성 접근을 제어합니다.
-   - FastAPI 기반 초경량 정적 파일 서빙 및 비동기 REST API (`/api/logs`)를 제공합니다.
-3. **빌드리스(Buildless) 프론트엔드:**
-   - 별도의 번들러(Node.js, Webpack, Vite 등) 없이 Vanilla JS (ES Modules), HTML5, CSS3만으로 작성되어 즉시 배포 및 구동 가능합니다.
-
----
-
-## 📋 객관적 5대 춤 판정 체크리스트 (`poseEngine.js`)
-
-| 항목 | 판정 기준 | 세부 분석 알고리즘 |
-| :--- | :--- | :--- |
-| **1. 관절 안정 인식** | `is_body_detected` | 어깨(11, 12) 및 골반(23, 24) 등 핵심 코어 관절 신뢰도 0.5 이상 |
-| **2. 운동 에너지 역치** | `is_moving` | 8대 주요 관절(어깨, 손목, 엉덩이, 발목)의 프레임 간 변위 속도를 계산하여 정지/단순 떨림 필터링 |
-| **3. 리듬 주기성 & 바운스** | `is_rhythmic` | 골반/손목의 시계열(최근 3초) 상하 수직 진동 및 피크 간격 분산도를 측정하여 규칙적 비트/바운스 검출 및 **추정 BPM(60~200)** 산출 |
-| **4. 사지 가동 범위** | `is_dynamic` | 단순 손가락 까딱임이 아닌 팔/다리의 공간 확장 궤적(Range of Motion) 확인 |
-| **5. 동작 지속성** | `is_sustained` | 일회성 돌발 동작(물건 줍기 등)과 구분하기 위해 1.5초 이상 연속 리듬 유지 확인 |
+| 지표 항목 | 측정 물리량 | 임계 기준 | 판정 근거 |
+| :--- | :--- | :--- | :--- |
+| **1. 운동 에너지 지표** | 12개 주요 관절 가속도 벡터 합 | **Score $\ge$ 50점** | 정지 상태(0~25) 및 걷기/주문 등 일상 동작(26~49)과 분리 |
+| **2. 리듬 주기성 (BPM)** | 골반 수직 변위 파형 자기상관도 | **주기성 $\ge$ 65%** | 불규칙 이동과 달리 음악 비트에 맞춘 일정한 리듬 바운스 입증 |
+| **3. 사지 가동 범위** | 어깨 대비 손목 궤적 분산 면적 | **상체 폭 대비 1.4배 이상** | 제자리 스마트폰 조작, 식사 등 일상 팔 움직임 배제 |
+| **4. 시간적 지속성** | 롤링 윈도우 내 연속 감지 시간 | **최소 3.0초 이상 연속 충족** | 순간적 기지개, 옷 털기 등 일회성 동작 오탐 방지 |
+| **5. 카메라 흔들림 면역** | 골반 대비 사지 상대 변위율 | **사지 독립 가동율 > 75%** | 직원의 카메라 흔들림이나 진동으로 인한 오탐 원천 차단 |
 
 ---
 
 ## 📂 디렉토리 구조
 ```
 DanceCheck/
-├── main.py              # FastAPI 서버 (정적 파일 서빙 + logs.json CRUD API)
-├── logs.json            # 판정 기록 저장 파일 (서버 실행 시 자동 초기화)
-├── requirements.txt     # fastapi, uvicorn
-├── .gitignore
-├── README.md
-└── static/
-    ├── index.html       # 모바일 퍼스트 반응형 UI
-    ├── style.css        # Cyberpunk Neon 모바일 다크 테마 (Safe Area 대응)
-    ├── app.js           # 카메라 제어, 7초 챌린지 모드, UI 실시간 갱신
-    └── poseEngine.js    # MediaPipe Pose Landmarker Lite 및 춤 판정 알고리즘
+├── main.py                  # FastAPI 관제 서버 (WebSocket Hub + 증거 영상 저장 API)
+├── logs.json                # 세션 측정 로그
+├── incidents.json           # 춤 위반 사건 및 증거 메타데이터 영구 저장소
+├── requirements.txt         # fastapi, uvicorn, python-multipart, websockets
+├── static/
+│   ├── dashboard.html       # [메인 컴퓨터] 다채널 CCTV 관제 센터 대시보드
+│   ├── dashboard.js         # 대시보드 웹소켓, 경보음, 증거 리포트 인스펙터
+│   ├── dashboard.css        # 전문 보안 관제 센터 다크 테마
+│   ├── camera.html          # [스마트폰] 카메라 노드 웹 클라이언트
+│   ├── camera.js            # 온디바이스 AI, 순환 녹화 버퍼, 자동 증거 업로드
+│   ├── poseEngine.js        # MediaPipe Pose 및 정밀 춤 판정 엔진
+│   ├── incidents/           # 자동 패키징된 5초 증거 영상 (.webm) 저장소
+│   ├── index.html           # 단일 기기 댄스체크 스튜디오
+│   ├── app.js               # 단일 기기 앱 로직
+│   └── style.css            # 스튜디오 다크 테마
 ```
 
 ---
 
-## 🚀 빠른 시작 (Getting Started)
+## 🚀 발표 시연 방법 (Demo Guide)
 
-### 1. 의존성 설치
-```bash
-pip install -r requirements.txt
-```
-
-### 2. 서버 실행
+### 1. 서버 구동 (메인 컴퓨터)
 ```bash
 python main.py
-# 또는
-uvicorn main:app --host 0.0.0.0 --port 8000
 ```
+*(기본 포트: `http://localhost:8000`)*
 
-### 3. 접속
-- **PC 브라우저:** `http://localhost:8000`
-- **모바일 브라우저 (iOS Safari / Android Chrome):** 같은 Wi-Fi 망에서 `http://[호스트_IP]:8000` 접속
+### 2. 관제 센터 화면 열기 (메인 컴퓨터)
+- 브라우저에서 `http://localhost:8000/dashboard` 접속
+- 상단의 **[카메라 노드 추가 (QR)]** 버튼 클릭
+
+### 3. 스마트폰 카메라 연결 (스마트폰 1~N대)
+- 스마트폰 기본 카메라로 화면의 QR 코드 스캔 (또는 `http://<서버IP>:8000/camera?cam=CAM-01&name=홀A` 접속)
+- 카메라 권한 허용 즉시 메인 컴퓨터 관제 화면에 **CAM-01 라이브 피드**가 활성화됩니다.
+
+### 4. 춤 시연 및 자동 증거 수집
+1. **일반 동작**: 스마트폰 앞에서 걷거나 서있기 ➔ `정상 감시 중` (경보 발생 안 함)
+2. **춤 동작**: 3초 이상 리듬에 맞춰 춤추기 ➔
+   - 스마트폰 화면에 "⚠️ [춤 감지] 관제 센터로 증거 영상 전송 완료!" 배너 노출
+   - 메인 컴퓨터 관제 화면에 즉시 **오디오 사이렌 알림** 및 해당 카메라 **빨간색 테두리 점멸**
+   - 우측 사건 피드에 즉시 등록되며, 클릭 시 **5초 증거 영상 재생** 및 **5대 판정 근거 보고서** 확인 가능!
+3. **발표 비상 안전망**: 메인 컴퓨터 화면의 **[⚡ 시연용 경보 테스트]** 버튼을 누르면 즉시 가상 춤 사건이 시뮬레이션되어 비상 상황에서도 완벽한 시연이 가능합니다.

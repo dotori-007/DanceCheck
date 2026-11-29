@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>DanceWatch - 스마트폰 카메라 노드</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+  <style>
+    :root {
+      --bg: #090a0f;
+      --surface: #12151e;
+      --surface-border: #1e2638;
+      --text: #f1f5f9;
+      --text-muted: #8492a6;
+      --accent: #3b82f6;
+      --emerald: #10b981;
+      --danger: #ef4444;
+      --amber: #f59e0b;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: Pretendard, -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* 상단 카메라 헤더 바 */
+    .cam-header {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 50;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 16px;
+      background: linear-gradient(180deg, rgba(9, 10, 15, 0.95) 0%, rgba(9, 10, 15, 0) 100%);
+      pointer-events: auto;
+    }
+
+    .cam-info {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background-color: var(--text-muted);
+      transition: background-color 0.3s;
+    }
+    .status-dot.live {
+      background-color: var(--emerald);
+      box-shadow: 0 0 10px var(--emerald);
+    }
+    .status-dot.danger {
+      background-color: var(--danger);
+      box-shadow: 0 0 12px var(--danger);
+      animation: pulse 1s infinite alternate;
+    }
+
+    @keyframes pulse {
+      from { transform: scale(1); opacity: 0.8; }
+      to { transform: scale(1.3); opacity: 1; }
+    }
+
+    .cam-title-group h1 {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.3px;
+    }
+
+    .cam-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, monospace;
+    }
+
+    .cam-controls {
+      display: flex;
+      gap: 8px;
+    }
+
+    .icon-btn {
+      background: rgba(18, 21, 30, 0.85);
+      border: 1px solid var(--surface-border);
+      color: var(--text);
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+    }
+    .icon-btn:active {
+      background: var(--surface-border);
+    }
+
+    /* 뷰포트 & 캔버스 */
+    .viewport {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+    }
+
+    video#webcam {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(1);
+    }
+    video#webcam.mirrored {
+      transform: scaleX(-1);
+    }
+
+    canvas#outputCanvas {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      z-index: 10;
+      pointer-events: none;
+    }
+
+    /* 뷰파인더 그리드 & 코너 가이드 */
+    .viewfinder-corners {
+      position: absolute;
+      inset: 20px;
+      border: 1px dashed rgba(255, 255, 255, 0.15);
+      border-radius: 12px;
+      pointer-events: none;
+      z-index: 20;
+    }
+
+    /* 하단 실시간 텔레메트리 바 */
+    .cam-footer {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      z-index: 50;
+      padding: 16px;
+      background: linear-gradient(0deg, rgba(9, 10, 15, 0.95) 0%, rgba(9, 10, 15, 0) 100%);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      pointer-events: auto;
+    }
+
+    .telemetry-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(18, 21, 30, 0.8);
+      border: 1px solid var(--surface-border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      backdrop-filter: blur(8px);
+    }
+
+    .telemetry-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .score-meter-wrap {
+      flex: 1;
+      margin: 0 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .meter-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .meter-track {
+      width: 100%;
+      height: 8px;
+      background: #1e2638;
+      border-radius: 4px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--emerald);
+      border-radius: 4px;
+      transition: width 0.15s ease-out, background-color 0.2s;
+    }
+
+    .meter-fill.warn {
+      background: var(--amber);
+    }
+    .meter-fill.danger {
+      background: var(--danger);
+    }
+
+    /* 경보 알림 배너 */
+    .alert-banner {
+      display: none;
+      background: rgba(239, 68, 68, 0.95);
+      color: #fff;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      text-align: center;
+      box-shadow: 0 4px 16px rgba(239, 68, 68, 0.4);
+      animation: alertSlide 0.3s ease-out;
+    }
+
+    @keyframes alertSlide {
+      from { transform: translateY(15px); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+
+    /* 초기 설정 모달 */
+    .config-modal {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.85);
+      z-index: 100;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .config-modal.active {
+      display: flex;
+    }
+
+    .config-card {
+      background: var(--surface);
+      border: 1px solid var(--surface-border);
+      border-radius: 16px;
+      padding: 24px;
+      width: 100%;
+      max-width: 360px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .config-card h2 {
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .input-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .input-group label {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .input-group input {
+      background: #090a0f;
+      border: 1px solid var(--surface-border);
+      color: #fff;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+    .input-group input:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      padding: 12px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 상단 헤더 -->
+  <header class="cam-header">
+    <div class="cam-info">
+      <div id="statusDot" class="status-dot"></div>
+      <div class="cam-title-group">
+        <h1 id="camNameDisplay">CAM-01 (홀 중앙)</h1>
+        <div id="serverStatus" class="cam-sub">서버 연결 중...</div>
+      </div>
+    </div>
+    <div class="cam-controls">
+      <button id="btnFlip" class="icon-btn" title="카메라 전환">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 10c0-4.418-3.582-8-8-8s-8 3.582-8 8c0 2.21 1.05 4.18 2.7 5.5"/><path d="M4 14c0 4.418 3.582 8 8 8s8-3.582 8-8c0-2.21-1.05-4.18-2.7-5.5"/><polyline points="20 4 20 10 14 10"/><polyline points="4 20 4 14 10 14"/></svg>
+      </button>
+      <button id="btnSettings" class="icon-btn" title="설정">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- 뷰포트 -->
+  <main class="viewport">
+    <video id="webcam" playsinline autoplay muted></video>
+    <canvas id="outputCanvas"></canvas>
+    <div class="viewfinder-corners"></div>
+  </main>
+
+  <!-- 하단 텔레메트리 -->
+  <footer class="cam-footer">
+    <div id="alertBanner" class="alert-banner">
+      🚨 [춤 행위 적발] 관제실로 5초 증거 영상 및 측정 근거 전송 중...
+    </div>
+
+    <div class="telemetry-row">
+      <div class="telemetry-badge">
+        <span id="verdictBadge">관제 모니터링 중</span>
+      </div>
+      <div class="score-meter-wrap">
+        <div class="meter-label">
+          <span>모션 강도</span>
+          <span id="scoreText">0 / 100</span>
+        </div>
+        <div class="meter-track">
+          <div id="meterFill" class="meter-fill"></div>
+        </div>
+      </div>
+      <div style="font-size: 11px; color: var(--text-muted); font-family: monospace;">
+        FPS: <span id="fpsDisplay">0</span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- 설정 모달 -->
+  <div id="configModal" class="config-modal">
+    <div class="config-card">
+      <h2>카메라 노드 설정</h2>
+      <div class="input-group">
+        <label>카메라 고유 ID</label>
+        <input type="text" id="inputCamId" value="CAM-01">
+      </div>
+      <div class="input-group">
+        <label>설치 위치 명칭</label>
+        <input type="text" id="inputCamName" value="홀 중앙">
+      </div>
+      <button id="btnSaveConfig" class="btn-primary">저장 및 적용</button>
+    </div>
+  </div>
+
+  <script type="module" src="/static/camera.js"></script>
+</body>
+</html>
