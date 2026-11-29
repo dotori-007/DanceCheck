@@ -222,7 +222,15 @@ async def camera_heartbeat_http(hb: CameraHeartbeat):
 @app.get("/api/camera/nodes")
 async def get_camera_nodes():
     """관제 대시보드용 카메라 노드 전체 목록 (HTTP 폴링 지원)"""
+    # 10초 이상 하트비트가 없는 카메라(HTTP 폴백 노드 포함)는 자동 제거
+    now = datetime.datetime.now()
     async with surveillance_manager._lock:
+        stale = [
+            cid for cid, c in surveillance_manager.cameras.items()
+            if (now - datetime.datetime.fromisoformat(c["last_seen"])).total_seconds() > 10
+        ]
+        for cid in stale:
+            del surveillance_manager.cameras[cid]
         return list(surveillance_manager.cameras.values())
 
 # --- 네트워크 정보 API (대시보드가 올바른 휴대폰 접속 URL 획득) ---

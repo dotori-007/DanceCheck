@@ -227,6 +227,11 @@ function updateCameraNode(cam) {
 }
 
 function renderAllCameras(cams) {
+  // 서버 목록에 없는 카드(연결 끊긴 카메라) 제거
+  const liveIds = new Set(cams.map(c => c.cam_id));
+  Array.from(cameraMap.keys()).forEach(id => {
+    if (!liveIds.has(id)) removeCameraNode(id);
+  });
   if (cams.length === 0) {
     emptyCamsPrompt.style.display = "flex";
   } else {
