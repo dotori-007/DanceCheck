@@ -157,6 +157,13 @@ function initMediaRecorder() {
   }
 }
 
+// 카메라 상태 캐시 (루프와 하트비트 전송 분리)
+let currentCamState = {
+  score: 0,
+  statusStr: "idle",
+  metrics: { status: "카메라 초기화 중" }
+};
+
 // 3. 관제 센터 WebSocket 연결
 function connectSurveillanceWebSocket() {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -169,6 +176,8 @@ function connectSurveillanceWebSocket() {
     isWsConnected = true;
     serverStatus.textContent = "관제 센터 연결됨 (LIVE)";
     statusDot.className = "status-dot live";
+    // 웹소켓 연결 성공 즉시 0초 등록 하트비트 발송!
+    sendHeartbeatTick();
   };
 
   ws.onclose = () => {
@@ -184,18 +193,25 @@ function connectSurveillanceWebSocket() {
   };
 }
 
-// 4. 썸네일 캡처 및 전송 (WebSocket 우선, HTTP Fallback 내장)
-function sendLiveThumbnail(score, statusStr, metrics) {
-  offscreenCtx.drawImage(video, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
-  const thumbnail = offscreenCanvas.toDataURL("image/jpeg", 0.45);
+// 4. 썸네일 캡처 및 전송 (독립 1초 타이머 동작, WebSocket 우선 / HTTP Fallback 내장)
+function sendHeartbeatTick() {
+  let thumbnail = null;
+  if (video && video.readyState >= 2 && video.videoWidth > 0) {
+    try {
+      offscreenCtx.drawImage(video, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+      thumbnail = offscreenCanvas.toDataURL("image/jpeg", 0.45);
+    } catch (e) {
+      console.warn("썸네일 캡처 실패:", e);
+    }
+  }
 
   const payload = {
     type: "heartbeat",
     cam_id: camId,
     name: camName,
-    status: statusStr,
-    score: score,
-    metrics: metrics,
+    status: currentCamState.statusStr,
+    score: currentCamState.score,
+    metrics: currentCamState.metrics,
     thumbnail: thumbnail
   };
 
@@ -216,6 +232,9 @@ function sendLiveThumbnail(score, statusStr, metrics) {
     }).catch(() => {});
   }
 }
+
+// 1초 주기로 독립적인 하트비트 전송 보장 (비전 AI 로딩 여부와 무관하게 관제 센터에 즉시 노출)
+setInterval(sendHeartbeatTick, 1000);
 
 // 5. 춤 감지 시 5초 증거 영상 및 근거 업로드
 async function triggerIncidentReport(metrics, windowMetrics) {
@@ -344,16 +363,14 @@ async function loop() {
       meterFill.className = "meter-fill";
     }
 
-    // 1초마다 관제 센터로 썸네일 및 하트비트 전송
-    const now = performance.now();
-    if (now - lastThumbnailTime >= THUMBNAIL_INTERVAL_MS) {
-      lastThumbnailTime = now;
-      sendLiveThumbnail(score, statusStr, {
-        energy: wm.avg_energy,
-        person_count: metrics.person_count,
-        bpm: metrics.bpm_estimate
-      });
-    }
+    // 하트비트 전송용 캐시 상태 갱신
+    currentCamState.score = score;
+    currentCamState.statusStr = statusStr;
+    currentCamState.metrics = {
+      energy: wm.avg_energy,
+      person_count: metrics.person_count,
+      bpm: metrics.bpm_estimate
+    };
   }
 
   requestAnimationFrame(loop);

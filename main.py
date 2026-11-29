@@ -313,6 +313,16 @@ async def websocket_surveillance(websocket: WebSocket):
         if not cam_id:
             cam_id = f"cam_{uuid.uuid4().hex[:6]}"
         await websocket.accept()
+        # 카메라 소켓 접속 즉시 즉각 대시보드에 등록 브로드캐스트
+        await surveillance_manager.register_or_update_camera(
+            cam_id=cam_id,
+            name=cam_name,
+            ws=websocket,
+            status_str="idle",
+            score=0.0,
+            metrics={"status": "연결됨"},
+            thumbnail=None
+        )
         try:
             while True:
                 msg = await websocket.receive_json()

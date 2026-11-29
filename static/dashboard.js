@@ -94,6 +94,7 @@ function connectSurveillanceHub() {
 
   ws.onopen = () => {
     console.log("관제 WebSocket 허브 연결 성공");
+    syncCameraNodesHttp();
   };
 
   ws.onmessage = (event) => {
@@ -110,6 +111,22 @@ function connectSurveillanceHub() {
     setTimeout(connectSurveillanceHub, 3000);
   };
 }
+
+// HTTP 백업 카메라 노드 동기화 (WebSocket 누락 또는 연결 지연 대비 1.5초 주기 능동 폴링)
+async function syncCameraNodesHttp() {
+  try {
+    const res = await fetch("/api/camera/nodes");
+    if (res.ok) {
+      const cams = await res.json();
+      if (Array.isArray(cams)) {
+        renderAllCameras(cams);
+      }
+    }
+  } catch (e) {
+    // 백그라운드 조용히 무시
+  }
+}
+setInterval(syncCameraNodesHttp, 1500);
 
 // 3. 서버 메시지 디스패처
 function handleServerMessage(msg) {
@@ -145,7 +162,10 @@ function updateCameraNode(cam) {
         <span class="cam-status-pill">LIVE</span>
       </div>
       <div class="cam-video-frame">
-        <img class="cam-thumb-img" src="${cam.thumbnail || ''}" alt="CCTV Feed">
+        <img class="cam-thumb-img" src="${cam.thumbnail || ''}" alt="CCTV Feed" style="${cam.thumbnail ? 'display:block;' : 'display:none;'}">
+        <div class="cam-placeholder-text" style="${cam.thumbnail ? 'display:none;' : 'display:flex;'} color: var(--text-muted); font-size: 12px; align-items: center; justify-content: center; height: 100%;">
+          🎥 카메라 영상 수신 대기 중...
+        </div>
         <div class="cam-overlay-alert">🚨 춤 동작 감지됨!</div>
       </div>
       <div class="cam-card-footer">
@@ -171,7 +191,12 @@ function updateCameraNode(cam) {
   const isDancing = cam.status === "dancing";
 
   const img = card.querySelector(".cam-thumb-img");
-  if (cam.thumbnail) img.src = cam.thumbnail;
+  const placeholder = card.querySelector(".cam-placeholder-text");
+  if (cam.thumbnail) {
+    img.src = cam.thumbnail;
+    img.style.display = "block";
+    if (placeholder) placeholder.style.display = "none";
+  }
 
   const scoreTextEl = card.querySelector(".cam-score-text");
   scoreTextEl.textContent = `${score} / 100`;
