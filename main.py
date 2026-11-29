@@ -3,7 +3,9 @@ import json
 import asyncio
 import uuid
 import shutil
-from datetime import datetime
+import socket
+import datetime
+import ipaddress
 from typing import List, Optional, Dict, Any, Set
 from contextlib import asynccontextmanager
 
@@ -18,10 +20,77 @@ LOGS_FILE_PATH = os.path.join(BASE_DIR, "logs.json")
 INCIDENTS_FILE_PATH = os.path.join(BASE_DIR, "incidents.json")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 INCIDENTS_DIR = os.path.join(STATIC_DIR, "incidents")
+CERT_FILE = os.path.join(BASE_DIR, "cert.pem")
+KEY_FILE = os.path.join(BASE_DIR, "key.pem")
 
 # 동시 파일 접근 제어를 위한 비동기 락
 file_lock = asyncio.Lock()
 incident_lock = asyncio.Lock()
+
+def get_local_ip() -> str:
+    """노트북의 로컬 Wi-Fi/이더넷 사설 IP 자동 탐지"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(('8.8.8.8', 80))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = '127.0.0.1'
+    finally:
+        s.close()
+    return ip
+
+def ensure_ssl_cert(ip: str, cert_path: str = CERT_FILE, key_path: str = KEY_FILE):
+    """
+    모바일 브라우저(Safari, Chrome)의 카메라(getUserMedia) 접근 권한 획득을 위해
+    로컬 IP와 localhost를 지원하는 자체 서명 SSL 인증서를 자동 생성합니다.
+    """
+    if os.path.exists(cert_path) and os.path.exists(key_path):
+        return
+
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives import serialization
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = issuer = x509.Name([
+            x509.NameAttribute(NameOID.COMMON_NAME, ip),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, 'DanceWatch Local NOC'),
+        ])
+        san_list = [
+            x509.DNSName('localhost'),
+            x509.IPAddress(ipaddress.ip_address('127.0.0.1')),
+        ]
+        try:
+            san_list.append(x509.IPAddress(ipaddress.ip_address(ip)))
+        except Exception:
+            pass
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=365))
+            .add_extension(x509.SubjectAlternativeName(san_list), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+
+        with open(key_path, 'wb') as f:
+            f.write(key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption()
+            ))
+        with open(cert_path, 'wb') as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+    except Exception as e:
+        print(f"SSL 인증서 생성 경고: {e}")
 
 def init_storage():
     """저장소 파일 및 증거 영상 디렉토리 초기화"""
@@ -45,16 +114,13 @@ def init_storage():
 # --- 관제 실시간 WebSocket 매니저 ---
 class SurveillanceManager:
     def __init__(self):
-        # 연결된 관제 대시보드 소켓 목록
         self.dashboards: Set[WebSocket] = set()
-        # 활성 카메라 상태: { cam_id: { "name": ..., "ws": ws, "last_seen": ..., "status": ..., "score": ..., "thumbnail": ... } }
         self.cameras: Dict[str, Dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
     async def connect_dashboard(self, ws: WebSocket):
         await ws.accept()
         self.dashboards.add(ws)
-        # 현재 등록된 카메라 목록 스냅샷 즉시 전송
         await self.send_camera_snapshot(ws)
 
     def disconnect_dashboard(self, ws: WebSocket):
@@ -69,11 +135,10 @@ class SurveillanceManager:
                 "score": score,
                 "metrics": metrics,
                 "thumbnail": thumbnail,
-                "last_seen": datetime.now().isoformat()
+                "last_seen": datetime.datetime.now().isoformat()
             }
             self.cameras[cam_id] = cam_data
 
-        # 대시보드들에 카메라 상태 브로드캐스트
         await self.broadcast_to_dashboards({
             "type": "camera_update",
             "camera": cam_data
@@ -131,32 +196,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- 레거시 Pydantic 모델 호환 ---
-class ChecklistStatus(BaseModel):
-    is_body_detected: bool = Field(..., description="전신/주요 관절 인식 여부")
-    is_moving: bool = Field(..., description="기준치 이상의 유의미한 움직임 감지")
-    is_rhythmic: bool = Field(..., description="리듬감 및 주기적 바운스/패턴 감지")
-    is_dynamic: bool = Field(..., description="사지 및 가동 범위(Range of Motion) 충족")
-    is_sustained: bool = Field(..., description="연속성 및 지속 시간 충족")
-
-class MetricDetails(BaseModel):
-    dance_score: float = Field(..., ge=0, le=100)
-    energy_level: float = Field(...)
-    bpm_estimate: Optional[float] = None
-    periodicity_score: float = Field(...)
-    analysis_duration_sec: float = Field(...)
-    fps: Optional[float] = None
-    person_count: Optional[int] = 1
-
-class DanceLogEntry(BaseModel):
-    session_id: Optional[str] = None
-    timestamp: Optional[str] = None
-    is_dancing: bool
-    confidence: float
-    checklist: ChecklistStatus
-    metrics: MetricDetails
-    notes: Optional[str] = None
-    user_agent: Optional[str] = None
+# --- 네트워크 정보 API (대시보드가 올바른 휴대폰 접속 IP 획득) ---
+@app.get("/api/network-info")
+async def get_network_info():
+    ip = get_local_ip()
+    is_https = os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE)
+    proto = "https" if is_https else "http"
+    port = int(os.environ.get("PORT", 8000))
+    return {
+        "local_ip": ip,
+        "port": port,
+        "protocol": proto,
+        "camera_url": f"{proto}://{ip}:{port}/camera",
+        "dashboard_url": f"{proto}://localhost:{port}/dashboard"
+    }
 
 # --- 시스템 헬스체크 ---
 @app.get("/api/health")
@@ -164,7 +217,8 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "DanceWatch Surveillance",
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": datetime.datetime.now().isoformat(),
+        "local_ip": get_local_ip(),
         "active_cameras": len(surveillance_manager.cameras),
         "active_dashboards": len(surveillance_manager.dashboards)
     }
@@ -181,8 +235,7 @@ async def websocket_surveillance(websocket: WebSocket):
         await surveillance_manager.connect_dashboard(websocket)
         try:
             while True:
-                data = await websocket.receive_text()
-                # 대시보드에서 들어오는 ping 등 처리
+                await websocket.receive_text()
         except WebSocketDisconnect:
             surveillance_manager.disconnect_dashboard(websocket)
         except Exception:
@@ -195,8 +248,7 @@ async def websocket_surveillance(websocket: WebSocket):
         try:
             while True:
                 msg = await websocket.receive_json()
-                msg_type = msg.get("type")
-                if msg_type == "heartbeat":
+                if msg.get("type") == "heartbeat":
                     await surveillance_manager.register_or_update_camera(
                         cam_id=cam_id,
                         name=msg.get("name", cam_name),
@@ -217,9 +269,6 @@ async def create_incident(
     video: UploadFile = File(...),
     metadata: str = Form(...)
 ):
-    """
-    모바일 카메라 노드에서 춤 감지 시 5초 증거 영상 및 XAI 근거 지표를 접수
-    """
     os.makedirs(INCIDENTS_DIR, exist_ok=True)
     try:
         data = json.loads(metadata)
@@ -227,16 +276,14 @@ async def create_incident(
         raise HTTPException(status_code=400, detail="유효하지 않은 metadata JSON 형식입니다.")
 
     incident_id = data.get("incident_id") or f"INC-{uuid.uuid4().hex[:8].upper()}"
-    timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    timestamp_file = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    timestamp_file = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     
-    # 비디오 확장자 감지
     filename_orig = video.filename or "evidence.webm"
     ext = os.path.splitext(filename_orig)[1] or ".webm"
     video_filename = f"{incident_id}_{timestamp_file}{ext}"
     video_disk_path = os.path.join(INCIDENTS_DIR, video_filename)
 
-    # 비디오 파일 저장
     try:
         with open(video_disk_path, "wb") as buffer:
             shutil.copyfileobj(video.file, buffer)
@@ -264,7 +311,6 @@ async def create_incident(
         "user_agent": data.get("user_agent", "Mobile Browser")
     }
 
-    # incidents.json에 추가
     async with incident_lock:
         records = []
         if os.path.exists(INCIDENTS_FILE_PATH):
@@ -280,7 +326,6 @@ async def create_incident(
         with open(INCIDENTS_FILE_PATH, "w", encoding="utf-8") as f:
             json.dump(records, f, ensure_ascii=False, indent=2)
 
-    # 연결된 관제 대시보드 화면에 즉시 실시간 경보 브로드캐스트!
     await surveillance_manager.broadcast_to_dashboards({
         "type": "incident_alert",
         "incident": incident_record
@@ -295,7 +340,6 @@ async def create_incident(
 
 @app.get("/api/incidents")
 async def get_incidents(limit: int = 50):
-    """사건 목록 최신순 조회"""
     async with incident_lock:
         if not os.path.exists(INCIDENTS_FILE_PATH):
             return []
@@ -310,11 +354,9 @@ async def get_incidents(limit: int = 50):
 
 @app.delete("/api/incidents")
 async def clear_incidents():
-    """사건 기록 및 증거 영상 초기화"""
     async with incident_lock:
         with open(INCIDENTS_FILE_PATH, "w", encoding="utf-8") as f:
             json.dump([], f, ensure_ascii=False, indent=2)
-        # 영상 디렉토리 비우기
         if os.path.exists(INCIDENTS_DIR):
             for file in os.listdir(INCIDENTS_DIR):
                 file_path = os.path.join(INCIDENTS_DIR, file)
@@ -325,50 +367,11 @@ async def clear_incidents():
                     pass
     return {"success": True, "message": "모든 위반 사건 및 증거 영상이 초기화되었습니다."}
 
-# --- 레거시 로그 API 호환 ---
-@app.get("/api/logs")
-async def get_logs(limit: int = 50):
-    async with file_lock:
-        if not os.path.exists(LOGS_FILE_PATH):
-            return []
-        try:
-            with open(LOGS_FILE_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return list(reversed(data))[:limit]
-        except Exception:
-            return []
-
-@app.post("/api/logs", status_code=status.HTTP_201_CREATED)
-async def create_log(log: DanceLogEntry):
-    entry = log.model_dump()
-    if not entry.get("timestamp"):
-        entry["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    async with file_lock:
-        records = []
-        if os.path.exists(LOGS_FILE_PATH):
-            try:
-                with open(LOGS_FILE_PATH, "r", encoding="utf-8") as f:
-                    records = json.load(f)
-            except Exception:
-                records = []
-        records.append(entry)
-        with open(LOGS_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(records, f, ensure_ascii=False, indent=2)
-    return {"success": True, "saved_entry": entry}
-
-@app.delete("/api/logs")
-async def clear_logs():
-    async with file_lock:
-        with open(LOGS_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump([], f, ensure_ascii=False, indent=2)
-    return {"success": True}
-
 # --- 정적 파일 및 SPA / 라우팅 마운트 ---
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/")
 async def root():
-    """기본 홈: 관제 대시보드로 이동"""
     dash_path = os.path.join(STATIC_DIR, "dashboard.html")
     if os.path.exists(dash_path):
         return FileResponse(dash_path)
@@ -399,5 +402,53 @@ async def serve_fallback(file_name: str):
 
 if __name__ == "__main__":
     import uvicorn
+    import qrcode
+
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False, workers=1)
+    local_ip = get_local_ip()
+
+    # 모바일 브라우저의 카메라(getUserMedia) 보안 정책(HTTPS 필수) 준수를 위해
+    # 기본값으로 자체 서명 SSL 인증서를 생성하여 HTTPS로 구동합니다.
+    use_https = os.environ.get("HTTP_ONLY", "0") != "1"
+    
+    if use_https:
+        ensure_ssl_cert(local_ip, CERT_FILE, KEY_FILE)
+        proto = "https"
+        ssl_key = KEY_FILE
+        ssl_cert = CERT_FILE
+    else:
+        proto = "http"
+        ssl_key = None
+        ssl_cert = None
+
+    dash_url = f"{proto}://localhost:{port}/dashboard"
+    cam_url = f"{proto}://{local_ip}:{port}/camera"
+
+    print("\n" + "=" * 68)
+    print(" ⚡ DanceWatch - 음식점 춤 관제 및 증거 수집 서버 (Local Only)")
+    print("=" * 68)
+    print(f" 🖥️  [노트북 관제 센터 접속]:")
+    print(f"     👉 {dash_url}\n")
+    print(f" 📱 [스마트폰 카메라 연결 링크] (동일 Wi-Fi):")
+    print(f"     👉 {cam_url}\n")
+    print(" 📷 [스마트폰 카메라 연결용 터미널 QR 코드]:")
+    print("    (스마트폰 기본 카메라로 아래 QR 코드를 직접 스캔하세요)")
+    print("-" * 68)
+    try:
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(cam_url)
+        qr.print_ascii(invert=True)
+    except Exception:
+        pass
+    print("-" * 68)
+    if use_https:
+        print(" 💡 [스마트폰 접속 시 팁]:")
+        print("    자체 서명 보안 인증서이므로 휴대폰 브라우저에 경고가 뜰 경우,")
+        print("    '고급' -> '안전하지 않음으로 이동 (계속 진행)'을 1회 누르시면")
+        print("    스마트폰 카메라 권한이 즉시 활성화되고 연결됩니다!")
+    print("=" * 68 + "\n")
+
+    if use_https and os.path.exists(ssl_key) and os.path.exists(ssl_cert):
+        uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False, workers=1, ssl_keyfile=ssl_key, ssl_certfile=ssl_cert)
+    else:
+        uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False, workers=1)

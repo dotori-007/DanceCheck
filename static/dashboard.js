@@ -360,10 +360,21 @@ async function clearAllIncidents() {
   }
 }
 
-// 9. QR 모달 열기
-function openQrModal() {
-  const origin = window.location.origin;
-  const camUrl = `${origin}/camera`;
+// 9. QR 모달 열기 (서버의 실제 로컬 IP 연동)
+async function openQrModal() {
+  let camUrl = `${window.location.origin}/camera`;
+  try {
+    const res = await fetch("/api/network-info");
+    if (res.ok) {
+      const netInfo = await res.json();
+      if (netInfo.camera_url) {
+        camUrl = netInfo.camera_url;
+      }
+    }
+  } catch (err) {
+    console.warn("네트워크 정보 조회 실패, 현재 origin 사용:", err);
+  }
+
   inputCamUrl.value = camUrl;
   qrImage.src = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(camUrl)}`;
   qrModal.classList.add("active");
