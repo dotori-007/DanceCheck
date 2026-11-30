@@ -153,6 +153,140 @@ class IncidentTests(ServerTestBase):
         self.assertEqual(r.status_code, 400)
 
 
+def video_size(path: str):
+    """ffmpeg 출력에서 영상 해상도 (w, h) 추출"""
+    import re
+    import imageio_ffmpeg
+    r = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-i", path], capture_output=True, timeout=30)
+    m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", r.stderr.decode(errors="ignore"))
+    return int(m.group(1)), int(m.group(2))
+
+
+def make_png(path: str, size: str = "1280x620") -> None:
+    import imageio_ffmpeg
+    subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+         "-f", "lavfi", "-i", f"color=c=white:s={size}", "-frames:v", "1", path],
+        check=True, capture_output=True, timeout=30,
+    )
+
+
+class EvidencePanelTests(ServerTestBase):
+    def setUp(self):
+        super().setUp()
+        self.clip = os.path.join(self.tmp, "clip.webm")
+        make_clip(self.clip, "640x360", "blue", 1.0)
+        self.panel = os.path.join(self.tmp, "panel.png")
+        make_png(self.panel)
+
+    def post_with_panel(self, clip, prev=None):
+        files = {
+            "video": ("clip.webm", open(clip, "rb"), "video/webm"),
+            "panel": ("panel.png", open(self.panel, "rb"), "image/png"),
+        }
+        if prev:
+            files["video_prev"] = ("prev.webm", open(prev, "rb"), "video/webm")
+        try:
+            return self.client.post("/api/incidents", data={"metadata": json.dumps({"incident_id": "INC-P"})},
+                                    files=files)
+        finally:
+            for f in files.values():
+                f[1].close()
+
+    def test_panel_is_stacked_under_video(self):
+        r = self.post_with_panel(self.clip)
+        self.assertEqual(r.status_code, 201, r.text)
+        files = os.listdir(main.INCIDENTS_DIR)
+        self.assertEqual(len(files), 1, files)  # 패널 PNG 등 임시 파일 정리됨
+        w, h = video_size(os.path.join(main.INCIDENTS_DIR, files[0]))
+        self.assertEqual(w, 640)
+        self.assertEqual(h, 360 + 310)  # 1280x620 패널을 폭 640에 맞춰 축소 → 높이 310
+        self.assertGreater(probe_duration(os.path.join(main.INCIDENTS_DIR, files[0])), 0.8)
+        record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
+        self.assertTrue(record["evidence_overlay"])
+
+    def test_panel_with_portrait_pre_roll(self):
+        prev = os.path.join(self.tmp, "prev.webm")
+        make_clip(prev, "360x640", "green", 1.0)
+        portrait = os.path.join(self.tmp, "portrait.webm")
+        make_clip(portrait, "360x640", "red", 1.0)
+        r = self.post_with_panel(portrait, prev=prev)
+        self.assertEqual(r.status_code, 201, r.text)
+        record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
+        self.assertTrue(record["includes_pre_roll"])
+        self.assertTrue(record["evidence_overlay"])
+        files = os.listdir(main.INCIDENTS_DIR)
+        w, h = video_size(os.path.join(main.INCIDENTS_DIR, files[0]))
+        self.assertEqual((w, h), (360, 640 + 174))
+
+    def test_without_panel_has_no_overlay(self):
+        r = self.post_incident({"incident_id": "INC-N"}, self.clip)
+        self.assertEqual(r.status_code, 201, r.text)
+        record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
+        self.assertFalse(record["evidence_overlay"])
+
+
+class CameraLiveTests(ServerTestBase):
+    def setUp(self):
+        super().setUp()
+        main.surveillance_manager.cameras.clear()
+
+    def tearDown(self):
+        main.surveillance_manager.cameras.clear()
+        super().tearDown()
+
+    def recv_until(self, ws, msg_type, limit=10):
+        for _ in range(limit):
+            msg = ws.receive_json()
+            if msg.get("type") == msg_type:
+                return msg
+        self.fail(f"{msg_type} 메시지를 받지 못함")
+
+    def test_frames_are_relayed_to_dashboard(self):
+        frame = "data:image/jpeg;base64,AAAA"
+        with self.client.websocket_connect("/ws/surveillance?role=dashboard") as dash:
+            self.recv_until(dash, "initial_cameras")
+            with self.client.websocket_connect("/ws/surveillance?role=camera&cam_id=CAM-T&name=t") as cam:
+                self.recv_until(dash, "camera_update")
+                cam.send_json({"type": "frame", "data": frame})
+                msg = self.recv_until(dash, "camera_frame")
+                self.assertEqual(msg["cam_id"], "CAM-T")
+                self.assertEqual(msg["thumbnail"], frame)
+                # 썸네일 없는 하트비트가 와도 최신 프레임은 유지
+                cam.send_json({"type": "heartbeat", "status": "idle", "metrics": {"verdict": "🧍 정지 상태 (Idle)"}})
+                upd = self.recv_until(dash, "camera_update")
+                self.assertEqual(upd["camera"]["thumbnail"], frame)
+                self.assertEqual(upd["camera"]["metrics"]["verdict"], "🧍 정지 상태 (Idle)")
+
+    def test_non_image_frames_are_ignored(self):
+        with self.client.websocket_connect("/ws/surveillance?role=camera&cam_id=CAM-X") as cam:
+            cam.send_json({"type": "frame", "data": "javascript:alert(1)"})
+            cam.send_json({"type": "heartbeat", "status": "idle"})
+            import time
+            time.sleep(0.2)
+            self.assertIsNone(main.surveillance_manager.cameras["CAM-X"]["thumbnail"])
+
+    def test_paused_status_from_http_heartbeat(self):
+        r = self.client.post("/api/camera/heartbeat", json={"cam_id": "CAM-H", "status": "paused"})
+        self.assertEqual(r.status_code, 200)
+        nodes = self.client.get("/api/camera/nodes").json()
+        self.assertEqual(nodes[0]["status"], "paused")
+
+    def test_silent_camera_marked_stale_then_removed(self):
+        import asyncio
+        import datetime as dt
+        self.client.post("/api/camera/heartbeat", json={"cam_id": "CAM-S", "status": "idle"})
+        mgr = main.surveillance_manager
+        now = dt.datetime.now()
+        asyncio.run(mgr.sweep_stale(now + dt.timedelta(seconds=main.CAMERA_STALE_SEC + 1)))
+        self.assertEqual(mgr.cameras["CAM-S"]["status"], "stale")
+        # 신호가 돌아오면 정상 상태로 복귀
+        self.client.post("/api/camera/heartbeat", json={"cam_id": "CAM-S", "status": "casual"})
+        self.assertEqual(mgr.cameras["CAM-S"]["status"], "casual")
+        asyncio.run(mgr.sweep_stale(now + dt.timedelta(seconds=main.CAMERA_REMOVE_SEC + 5)))
+        self.assertNotIn("CAM-S", mgr.cameras)
+
+
 class DeleteTokenTests(ServerTestBase):
     def test_delete_open_without_token_configured(self):
         self.assertEqual(self.client.delete("/api/incidents").status_code, 200)

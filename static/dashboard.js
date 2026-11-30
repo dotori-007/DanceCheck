@@ -141,6 +141,8 @@ function handleServerMessage(msg) {
     renderAllCameras(msg.cameras || []);
   } else if (msg.type === "camera_update") {
     updateCameraNode(msg.camera);
+  } else if (msg.type === "camera_frame") {
+    updateCameraFrame(msg.cam_id, msg.thumbnail);
   } else if (msg.type === "camera_removed") {
     removeCameraNode(msg.cam_id);
   } else if (msg.type === "incident_alert") {
@@ -176,6 +178,10 @@ function updateCameraNode(cam) {
         <div class="cam-overlay-alert">🚨 춤 동작 감지됨!</div>
       </div>
       <div class="cam-card-footer">
+        <div class="cam-state-line">
+          <span class="cam-verdict-text">상태 수신 대기 중</span>
+          <span class="cam-fps-text">- fps</span>
+        </div>
         <div class="cam-metric-line">
           <span>모션 강도</span>
           <span class="cam-score-text">0 / 100</span>
@@ -187,7 +193,7 @@ function updateCameraNode(cam) {
     `;
 
     cctvGrid.appendChild(card);
-    node = { element: card, data: cam };
+    node = { element: card, data: cam, lastFrameAt: 0, frameTimes: [] };
     cameraMap.set(cam.cam_id, node);
   }
 
@@ -197,13 +203,17 @@ function updateCameraNode(cam) {
   const score = Math.round(cam.score || 0);
   const isDancing = cam.status === "dancing";
 
-  const img = card.querySelector(".cam-thumb-img");
-  const placeholder = card.querySelector(".cam-placeholder-text");
-  if (safeImageSrc(cam.thumbnail)) {
-    img.src = cam.thumbnail;
-    img.style.display = "block";
-    if (placeholder) placeholder.style.display = "none";
+  // 라이브 프레임(WebSocket)이 최근 2초 내에 들어왔다면 폴링/하트비트의 오래된 썸네일로 덮어쓰지 않음
+  if (Date.now() - (node.lastFrameAt || 0) > 2000) {
+    setCardImage(card, cam.thumbnail);
   }
+
+  const verdictEl = card.querySelector(".cam-verdict-text");
+  const verdict = cam.metrics?.verdict || cam.metrics?.status || "";
+  verdictEl.textContent = cam.status === "stale"
+    ? "⚠️ 카메라 신호 끊김 (네트워크/화면 꺼짐 확인)"
+    : (verdict || "관제 모니터링 중");
+  card.classList.toggle("offline", cam.status === "paused" || cam.status === "stale");
 
   const scoreTextEl = card.querySelector(".cam-score-text");
   scoreTextEl.textContent = `${score} / 100`;
@@ -213,7 +223,17 @@ function updateCameraNode(cam) {
 
   const pill = card.querySelector(".cam-status-pill");
 
-  if (isDancing) {
+  if (cam.status === "paused") {
+    card.classList.remove("alert-mode");
+    pill.className = "cam-status-pill muted";
+    pill.textContent = "일시정지";
+    meterFill.className = "cam-meter-fill";
+  } else if (cam.status === "stale") {
+    card.classList.remove("alert-mode");
+    pill.className = "cam-status-pill warn";
+    pill.textContent = "신호 끊김";
+    meterFill.className = "cam-meter-fill";
+  } else if (isDancing) {
     card.classList.add("alert-mode");
     pill.className = "cam-status-pill danger";
     pill.textContent = "DANCE ALERT";
@@ -221,17 +241,49 @@ function updateCameraNode(cam) {
   } else if (score >= 26) {
     card.classList.remove("alert-mode");
     pill.className = "cam-status-pill";
-    pill.textContent = "NORMAL MOTION";
+    pill.textContent = "움직임";
     meterFill.className = "cam-meter-fill warn";
   } else {
     card.classList.remove("alert-mode");
     pill.className = "cam-status-pill";
-    pill.textContent = "LIVE";
+    pill.textContent = "LIVE · 정지";
     meterFill.className = "cam-meter-fill";
   }
 
   updateHeaderCameraCount();
 }
+
+function setCardImage(card, src) {
+  if (!safeImageSrc(src)) return;
+  const img = card.querySelector(".cam-thumb-img");
+  const placeholder = card.querySelector(".cam-placeholder-text");
+  img.src = src;
+  img.style.display = "block";
+  if (placeholder) placeholder.style.display = "none";
+}
+
+// 라이브 프레임 수신 (카메라 → 서버 → 대시보드 WebSocket 중계, 초당 약 10프레임)
+function updateCameraFrame(camId, src) {
+  const node = cameraMap.get(camId);
+  if (!node || !safeImageSrc(src)) return;
+  const now = Date.now();
+  node.lastFrameAt = now;
+  node.frameTimes.push(now);
+  while (node.frameTimes.length && now - node.frameTimes[0] > 1000) node.frameTimes.shift();
+  setCardImage(node.element, src);
+}
+
+// 카드별 실제 수신 fps 표시 (라이브 프레임이 없으면 HTTP 폴백 1fps)
+setInterval(() => {
+  const now = Date.now();
+  cameraMap.forEach(node => {
+    while (node.frameTimes.length && now - node.frameTimes[0] > 1000) node.frameTimes.shift();
+    const el = node.element.querySelector(".cam-fps-text");
+    if (!el) return;
+    const fps = node.frameTimes.length;
+    el.textContent = fps > 0 ? `${fps} fps` : (node.data?.thumbnail ? "≤1 fps" : "- fps");
+  });
+}, 500);
 
 function renderAllCameras(cams) {
   // 서버 목록에 없는 카드(연결 끊긴 카메라) 제거
@@ -367,9 +419,12 @@ function openEvidenceModal(item) {
 
   // 판정 채택 사유
   modalReasonsList.innerHTML = "";
-  const reasons = Array.isArray(item.reasons) ? item.reasons : [];
+  const reasons = Array.isArray(item.reasons) ? [...item.reasons] : [];
   if (item.includes_pre_roll) {
     reasons.unshift("증거 영상: 감지 이전 장면 포함 (직전 세그먼트 연결)");
+  }
+  if (item.evidence_overlay) {
+    reasons.unshift("증거 영상 하단에 판정 근거 패널이 함께 저장됨");
   }
   reasons.forEach((r) => {
     const li = document.createElement("li");
@@ -690,6 +745,8 @@ async function triggerDemoSimulation() {
   const demoExt = (demoBlob.type || "").includes("mp4") ? "mp4" : "webm";
   const formData = new FormData();
   formData.append("video", demoBlob, `${dummyMetadata.incident_id}.${demoExt}`);
+  const panelBlob = window.DanceWatchPanel ? await window.DanceWatchPanel.render(dummyMetadata).catch(() => null) : null;
+  if (panelBlob) formData.append("panel", panelBlob, `${dummyMetadata.incident_id}_panel.png`);
   formData.append("metadata", JSON.stringify(dummyMetadata));
 
   try {

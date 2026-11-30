@@ -4,7 +4,7 @@
  * 
  * 기능:
  * 1. 온디바이스 MediaPipe 포즈 인식 및 3초 롤링 윈도우 판정 (poseEngine.js)
- * 2. 관제 센터 WebSocket 연결 및 1초 주기 라이브 썸네일/상태 하트비트 전송
+ * 2. 관제 센터 WebSocket 연결: 초당 10프레임 라이브 영상(스켈레톤 포함) + 1초 주기 상태 하트비트
  * 3. 5초 단위 완결 세그먼트 연속 녹화 (직전 세그먼트 보관 → 감지 이전 장면 포함)
  * 4. 춤 감지 시 백엔드 /api/incidents 로 증거 영상 및 정량 근거 지표 자동 업로드
  */
@@ -55,13 +55,16 @@ const POST_ROLL_MS = 2000;   // 감지 이후 최소 녹화 시간
 let lastIncidentUploadTime = 0;
 const INCIDENT_COOLDOWN_MS = 10000; // 동일 사건 중복 업로드 방지 쿨다운 (10초)
 
-// 썸네일 전송 타이머
-let lastThumbnailTime = 0;
-const THUMBNAIL_INTERVAL_MS = 1000;
+// 라이브 프레임 전송 (WebSocket 연결 시 초당 10프레임, HTTP 폴백은 하트비트에 1fps 썸네일)
+const FRAME_INTERVAL_MS = 100;
+const FRAME_WIDTH = 360;
+const FRAME_QUALITY = 0.55;
+const MAX_WS_BUFFER = 256 * 1024; // 전송 대기량이 쌓이면 프레임 건너뜀 (느린 회선 보호)
 const offscreenCanvas = document.createElement("canvas");
-offscreenCanvas.width = 240;
-offscreenCanvas.height = 135;
+offscreenCanvas.width = FRAME_WIDTH;
+offscreenCanvas.height = 203;
 const offscreenCtx = offscreenCanvas.getContext("2d");
+let isPageHidden = document.visibilityState === "hidden";
 
 // UI 초기 반영
 function updateCamLabel() {
@@ -175,9 +178,9 @@ function startSegment() {
 
     // 사건이 대기 중이면 [직전 세그먼트 + 방금 완성된 세그먼트]를 증거로 업로드
     if (pendingIncident && blob.size > 0) {
-      const { metadata, prevBlob } = pendingIncident;
+      const { metadata, prevBlob, panelPromise } = pendingIncident;
       pendingIncident = null;
-      uploadIncident(metadata, blob, prevBlob);
+      panelPromise.then(panelBlob => uploadIncident(metadata, blob, prevBlob, panelBlob));
     }
     if (blob.size > 0) lastSegmentBlob = blob;
 
@@ -230,31 +233,53 @@ function connectSurveillanceWebSocket() {
 }
 
 // 4. 썸네일 캡처 및 전송 (독립 1초 타이머 동작, WebSocket 우선 / HTTP Fallback 내장)
-function sendHeartbeatTick() {
-  let thumbnail = null;
-  if (video && video.readyState >= 2 && video.videoWidth > 0) {
-    try {
-      offscreenCtx.drawImage(video, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
-      thumbnail = offscreenCanvas.toDataURL("image/jpeg", 0.45);
-    } catch (e) {
-      console.warn("썸네일 캡처 실패:", e);
-    }
+// 현재 화면(영상 + 스켈레톤)을 작은 JPEG data URL로 캡처
+function captureFrame(quality) {
+  if (!video || video.readyState < 2 || !video.videoWidth) return null;
+  const h = Math.round(FRAME_WIDTH * video.videoHeight / video.videoWidth / 2) * 2;
+  if (offscreenCanvas.height !== h) offscreenCanvas.height = h;
+  try {
+    offscreenCtx.drawImage(video, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+    if (canvas.width > 0) offscreenCtx.drawImage(canvas, 0, 0, offscreenCanvas.width, offscreenCanvas.height);
+    return offscreenCanvas.toDataURL("image/jpeg", quality);
+  } catch (e) {
+    console.warn("프레임 캡처 실패:", e);
+    return null;
   }
+}
 
-  const payload = {
+function isWsOpen() {
+  return isWsConnected && ws && ws.readyState === WebSocket.OPEN;
+}
+
+// 라이브 프레임 스트리밍 (WebSocket 전용)
+function sendFrameTick() {
+  if (isPageHidden || !isWsOpen()) return;
+  if (ws.bufferedAmount > MAX_WS_BUFFER) return;
+  const frame = captureFrame(FRAME_QUALITY);
+  if (frame) ws.send(JSON.stringify({ type: "frame", data: frame }));
+}
+setInterval(sendFrameTick, FRAME_INTERVAL_MS);
+
+function buildHeartbeat(includeThumbnail) {
+  const paused = isPageHidden;
+  return {
     type: "heartbeat",
     cam_id: camId,
     name: camName,
-    status: currentCamState.statusStr,
-    score: currentCamState.score,
-    metrics: currentCamState.metrics,
-    thumbnail: thumbnail
+    status: paused ? "paused" : currentCamState.statusStr,
+    score: paused ? 0 : currentCamState.score,
+    metrics: paused ? { verdict: "카메라 화면 꺼짐 / 백그라운드 (감시 일시정지)" } : currentCamState.metrics,
+    thumbnail: includeThumbnail && !paused ? captureFrame(0.45) : null
   };
+}
 
-  // 1순위: WebSocket 연결되어 있으면 초고속 전송
-  if (isWsConnected && ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(payload));
+function sendHeartbeatTick() {
+  // 1순위: WebSocket (라이브 프레임이 따로 가므로 썸네일 생략)
+  if (isWsOpen()) {
+    ws.send(JSON.stringify(buildHeartbeat(false)));
   } else {
+    const payload = buildHeartbeat(true);
     // 2순위: WebSocket 미연결 시 HTTP POST 폴링으로 전송 (호스팅/방화벽 대비)
     fetch("/api/camera/heartbeat", {
       method: "POST",
@@ -271,6 +296,29 @@ function sendHeartbeatTick() {
 
 // 1초 주기로 독립적인 하트비트 전송 보장 (비전 AI 로딩 여부와 무관하게 관제 센터에 즉시 노출)
 setInterval(sendHeartbeatTick, 1000);
+
+// 화면 꺼짐/앱 전환 시 즉시 '일시정지' 상태를 관제 센터에 알림 (백그라운드에서는 타이머가 멈추므로)
+function announcePause() {
+  const payload = buildHeartbeat(false);
+  if (isWsOpen()) {
+    ws.send(JSON.stringify(payload));
+  } else if (navigator.sendBeacon) {
+    navigator.sendBeacon("/api/camera/heartbeat", new Blob([JSON.stringify(payload)], { type: "application/json" }));
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  isPageHidden = document.visibilityState === "hidden";
+  if (isPageHidden) {
+    announcePause();
+  } else {
+    sendHeartbeatTick();
+  }
+});
+window.addEventListener("pagehide", () => {
+  isPageHidden = true;
+  announcePause();
+});
 
 // 5. 춤 감지 시 5초 증거 영상 및 근거 업로드
 async function triggerIncidentReport(metrics, windowMetrics) {
@@ -333,7 +381,11 @@ async function triggerIncidentReport(metrics, windowMetrics) {
 
   // 현재 세그먼트(감지 시점 포함)가 끝나면 직전 세그먼트와 함께 업로드
   // 세그먼트 종료까지 POST_ROLL_MS 보다 많이 남았으면 POST_ROLL_MS 후 조기 마감
-  pendingIncident = { metadata, prevBlob: lastSegmentBlob };
+  // 판정 근거 패널 이미지는 녹화가 끝나기 전에 미리 그려 둔다 (서버가 영상 하단에 합성)
+  const panelPromise = window.DanceWatchPanel
+    ? window.DanceWatchPanel.render(metadata).catch(() => null)
+    : Promise.resolve(null);
+  pendingIncident = { metadata, prevBlob: lastSegmentBlob, panelPromise };
   const rec = segRecorder;
   const remaining = SEGMENT_MS - (Date.now() - segStartTime);
   if (remaining > POST_ROLL_MS) {
@@ -364,13 +416,16 @@ function buildEvidence(windowMetrics) {
   });
 }
 
-async function uploadIncident(metadata, videoBlob, prevBlob) {
+async function uploadIncident(metadata, videoBlob, prevBlob, panelBlob) {
   const ext = (videoBlob.type || "").includes("mp4") ? "mp4" : "webm";
   const formData = new FormData();
   formData.append("video", videoBlob, `${metadata.incident_id}.${ext}`);
   if (prevBlob && prevBlob.size > 0) {
     const prevExt = (prevBlob.type || "").includes("mp4") ? "mp4" : "webm";
     formData.append("video_prev", prevBlob, `${metadata.incident_id}_prev.${prevExt}`);
+  }
+  if (panelBlob && panelBlob.size > 0) {
+    formData.append("panel", panelBlob, `${metadata.incident_id}_panel.png`);
   }
   formData.append("metadata", JSON.stringify(metadata));
 
