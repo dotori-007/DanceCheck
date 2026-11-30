@@ -123,8 +123,12 @@ def ensure_ssl_cert(ip: str, cert_path: str = CERT_FILE, key_path: str = KEY_FIL
     except Exception as e:
         print(f"SSL 인증서 생성 경고: {e}")
 
-EVIDENCE_MAX_SIDE = 640   # 증거 영상 긴 변 최대 픽셀 (무료 호스팅 CPU 부하 절감)
-EVIDENCE_FPS = 20
+# 증거 영상 최대 크기: 높이 480 (판정 근거 패널 글씨가 읽히는 최소 크기) / 폭 1280
+# 카메라가 [영상+본 트래킹 | 판정 근거 그래프] 를 좌우로 합성해 보내므로 폭 기준이 아닌 높이 기준으로 제한
+EVIDENCE_MAX_W = 1280
+EVIDENCE_MAX_H = 480
+EVIDENCE_FPS = 15
+EVIDENCE_LAYOUTS = ("side_by_side",)
 
 
 def probe_video_size(exe: str, path: str) -> Optional[tuple]:
@@ -146,8 +150,8 @@ def render_evidence_mp4(current_path: str, prev_path: Optional[str], panel_path:
     """
     증거 영상을 H.264 MP4 한 파일로 만든다 (ffmpeg 1회 인코딩).
       - prev_path  : 감지 직전 세그먼트 → 앞에 이어 붙임 (감지 이전 장면)
-      - panel_path : 판정 근거 패널 PNG → 영상 아래에 붙임 (브라우저가 그려서 서버 한글 폰트 불필요)
-    해상도는 긴 변 EVIDENCE_MAX_SIDE 로 줄여 무료 호스팅에서도 빠르게 처리한다.
+      - panel_path : 판정 근거 패널 PNG → 영상 오른쪽에 붙임 (카메라가 좌우 합성 녹화를 못 하는 기기용 대체 경로)
+    해상도는 EVIDENCE_MAX_W x EVIDENCE_MAX_H 안으로 줄여 무료 호스팅에서도 빠르게 처리한다.
     """
     try:
         import subprocess
@@ -158,7 +162,7 @@ def render_evidence_mp4(current_path: str, prev_path: Optional[str], panel_path:
             print("증거 영상 처리 실패: 해상도를 읽을 수 없음", current_path)
             return False
         w, h = size
-        k = min(1.0, EVIDENCE_MAX_SIDE / max(w, h))
+        k = min(1.0, EVIDENCE_MAX_W / w, EVIDENCE_MAX_H / h)
         tw, th = _even(w * k), _even(h * k)
         fit = (f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
                f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={EVIDENCE_FPS},format=yuv420p")
@@ -182,8 +186,8 @@ def render_evidence_mp4(current_path: str, prev_path: Optional[str], panel_path:
 
         if panel_path:
             cmd += ["-loop", "1", "-framerate", str(EVIDENCE_FPS), "-i", panel_path]
-            parts.append(f"[{idx}:v]scale={tw}:-2,format=yuv420p[panel]")
-            parts.append("[body][panel]vstack=inputs=2:shortest=1[out]")
+            parts.append(f"[{idx}:v]scale=-2:{th},setsar=1,format=yuv420p[panel]")
+            parts.append("[body][panel]hstack=inputs=2:shortest=1[out]")
         else:
             parts.append("[body]null[out]")
 
@@ -597,6 +601,8 @@ def build_incident_record(data: Dict[str, Any], video_status: str) -> Dict[str, 
         "reasons": data.get("reasons", []),
         "includes_pre_roll": False,
         "evidence_overlay": False,
+        # side_by_side: 카메라가 [영상+본 트래킹 | 판정 근거·변화 그래프] 를 직접 합성해 녹화함
+        "evidence_layout": data.get("evidence_layout") if data.get("evidence_layout") in EVIDENCE_LAYOUTS else None,
         "user_agent": data.get("user_agent", "Mobile Browser"),
     }
 
@@ -659,6 +665,8 @@ async def process_incident_video(incident_id: str, paths: Dict[str, Optional[str
     mp4_name = f"{base}.mp4"
     mp4_path = os.path.join(INCIDENTS_DIR, mp4_name)
     raw, prev, panel = paths["raw"], paths["prev"], paths["panel"]
+    existing = await find_incident(incident_id)
+    composite = bool(existing and existing.get("evidence_layout") == "side_by_side")
 
     async with encode_semaphore:
         ok = await asyncio.to_thread(render_evidence_mp4, raw, prev, panel, mp4_path)
@@ -672,7 +680,7 @@ async def process_incident_video(incident_id: str, paths: Dict[str, Optional[str
     if ok:
         remove_quietly(raw)
         fields = {"video_url": f"/static/incidents/{mp4_name}", "video_status": "ready",
-                  "includes_pre_roll": used_prev, "evidence_overlay": used_panel}
+                  "includes_pre_roll": used_prev, "evidence_overlay": used_panel or composite}
     else:
         ext = os.path.splitext(raw)[1]
         raw_name = f"{base}{ext}"

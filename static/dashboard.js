@@ -439,7 +439,9 @@ function openEvidenceModal(item) {
     reasons.unshift(`${VIDEO_STATUS_TEXT[item.video_status]} (완료되면 자동으로 표시됩니다)`);
   }
   if (item.evidence_overlay) {
-    reasons.unshift("증거 영상 하단에 판정 근거 패널이 함께 저장됨");
+    reasons.unshift(item.evidence_layout === "side_by_side"
+      ? "증거 영상 구성: 왼쪽 = 촬영 영상 + 본 트래킹 / 오른쪽 = 판정 근거 + 최근 10초 지표 변화 그래프"
+      : "증거 영상 오른쪽에 판정 근거 패널이 함께 저장됨");
   }
   reasons.forEach((r) => {
     const li = document.createElement("li");

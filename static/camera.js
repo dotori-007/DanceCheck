@@ -6,6 +6,7 @@
  * 1. 온디바이스 MediaPipe 포즈 인식 및 3초 롤링 윈도우 판정 (poseEngine.js)
  * 2. 관제 센터 WebSocket 연결: 1초 주기 상태 하트비트 + 라이브 썸네일(스켈레톤 포함, 1fps)
  * 3. 5초 단위 완결 세그먼트 연속 녹화 (직전 세그먼트 보관 → 감지 이전 장면 포함)
+ *    녹화 화면 = [왼쪽] 카메라 영상 + 본 트래킹 | [오른쪽] 판정 근거 + 최근 10초 지표 변화 그래프
  * 4. 춤 감지 시 백엔드 /api/incidents 로 증거 영상 및 정량 근거 지표 자동 업로드
  */
 
@@ -63,6 +64,28 @@ offscreenCanvas.width = FRAME_WIDTH;
 offscreenCanvas.height = 203;
 const offscreenCtx = offscreenCanvas.getContext("2d");
 let isPageHidden = document.visibilityState === "hidden";
+
+// 증거 영상 합성 캔버스: [왼쪽] 카메라 영상 + 본 트래킹 | [오른쪽] 판정 근거 및 변화 그래프
+// 이 캔버스를 그대로 녹화하므로 서버는 이어 붙이기만 하면 된다
+const COMP_H = 480;
+const COMP_FPS = 15;
+const HISTORY_SEC = 10;
+const ALERT_HOLD_MS = 8000;      // 감지 후 패널에 판정 결과를 고정 표시하는 시간
+const compCanvas = document.createElement("canvas");
+const compCtx = compCanvas.getContext("2d");
+const panelCanvas = document.createElement("canvas");
+const panelCtx = panelCanvas.getContext("2d");
+let compLeftW = 0;
+let compStream = null;
+let compTick = 0;
+let segComposite = false;        // 현재 세그먼트가 합성 화면을 녹화 중인지
+const evidenceHistory = [];      // { t, n: [기준 대비 비율 5개] }
+let lastHistoryT = 0;
+let latestEvidence = [];
+let latestScore = 0;
+let alertState = null;           // { incident_id, t, until, score, evidence }
+const detectionMarks = [];       // 감지 시점 (그래프에 빨간선)
+const canComposite = typeof compCanvas.captureStream === "function";
 
 // UI 초기 반영
 function updateCamLabel() {
@@ -150,8 +173,100 @@ function initMediaRecorder() {
     return;
   }
   segMime = pickRecorderMime();
+  setupCompositor();
   startSegment();
 }
+
+// 합성 캔버스 크기 결정 (높이 480 고정, 왼쪽 폭은 카메라 비율에 맞춤) 및 녹화 스트림 생성
+function setupCompositor() {
+  if (!canComposite || !window.DanceWatchPanel || !window.DanceWatchPanel.draw) {
+    compStream = null;
+    return;
+  }
+  const vw = video.videoWidth || 640;
+  const vh = video.videoHeight || 480;
+  const panelW = window.DanceWatchPanel.PANEL_W;
+  const leftW = Math.min(960, Math.max(240, Math.round(COMP_H * vw / vh / 2) * 2));
+  if (compStream && compLeftW === leftW) return;
+  compLeftW = leftW;
+  compCanvas.width = leftW + panelW;
+  compCanvas.height = COMP_H;
+  panelCanvas.width = panelW;
+  panelCanvas.height = COMP_H;
+  drawComposite(true);
+  if (compStream) compStream.getTracks().forEach(t => t.stop());
+  try {
+    compStream = compCanvas.captureStream(COMP_FPS);
+  } catch (err) {
+    console.warn("합성 화면 녹화 미지원, 원본 카메라 녹화로 대체:", err);
+    compStream = null;
+  }
+}
+
+// CCTV 스타일 시각 (YYYY-MM-DD HH:MM:SS)
+function fmtStamp(withDate) {
+  const d = new Date();
+  const p = n => String(n).padStart(2, "0");
+  const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return withDate ? `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${time}` : time;
+}
+
+function renderPanel() {
+  const now = performance.now();
+  const alert = alertState && now < alertState.until ? alertState : null;
+  while (detectionMarks.length && now - detectionMarks[0] > HISTORY_SEC * 1000) detectionMarks.shift();
+  window.DanceWatchPanel.draw(panelCtx, panelCanvas.width, panelCanvas.height, {
+    camera: `${camId} (${camName})`,
+    clock: fmtStamp(false),
+    alert,
+    // 경보 중에는 판정 당시 값을 고정 표시, 그래프는 계속 실시간
+    score: alert ? alert.score : latestScore,
+    evidence: alert ? alert.evidence : latestEvidence,
+    history: evidenceHistory,
+    now,
+    windowMs: HISTORY_SEC * 1000,
+    marks: detectionMarks
+  });
+}
+
+function drawComposite(forcePanel = false) {
+  if (!compCanvas.width || (!compStream && !forcePanel)) return;
+  const H = compCanvas.height;
+  compCtx.fillStyle = "#000";
+  compCtx.fillRect(0, 0, compLeftW, H);
+  if (video.readyState >= 2 && video.videoWidth) {
+    const k = Math.min(compLeftW / video.videoWidth, H / video.videoHeight);
+    const dw = video.videoWidth * k;
+    const dh = video.videoHeight * k;
+    const dx = (compLeftW - dw) / 2;
+    const dy = (H - dh) / 2;
+    compCtx.drawImage(video, dx, dy, dw, dh);
+    if (canvas.width > 0) compCtx.drawImage(canvas, dx, dy, dw, dh); // 본 트래킹
+  }
+  // CCTV 스타일 시각/카메라 표시
+  const stamp = `${camId}  ${fmtStamp(true)}`;
+  compCtx.font = '600 14px "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", sans-serif';
+  compCtx.textBaseline = "middle";
+  compCtx.textAlign = "left";
+  const tw = Math.min(compLeftW - 16, compCtx.measureText(stamp).width + 16);
+  compCtx.fillStyle = "rgba(0, 0, 0, 0.55)";
+  compCtx.fillRect(8, 8, tw, 24);
+  compCtx.fillStyle = "#ffffff";
+  compCtx.fillText(stamp, 16, 20, compLeftW - 32);
+  if (alertState && performance.now() < alertState.until) {
+    compCtx.strokeStyle = "#ef4444";
+    compCtx.lineWidth = 6;
+    compCtx.strokeRect(3, 3, compLeftW - 6, H - 6);
+  }
+
+  // 패널은 5fps 로만 다시 그림 (휴대폰 CPU 절약)
+  if (forcePanel || compTick % 3 === 0) renderPanel();
+  compTick++;
+  compCtx.drawImage(panelCanvas, compLeftW, 0);
+}
+setInterval(() => {
+  if (!isPageHidden && compStream) drawComposite();
+}, Math.round(1000 / COMP_FPS));
 
 function startSegment() {
   if (!stream) return;
@@ -160,7 +275,8 @@ function startSegment() {
   try {
     const opts = { videoBitsPerSecond: 1500000 };
     if (segMime) opts.mimeType = segMime;
-    rec = new MediaRecorder(stream, opts);
+    rec = new MediaRecorder(compStream || stream, opts);
+    segComposite = !!compStream;
   } catch (err) {
     console.warn("MediaRecorder 생성 실패:", err);
     return;
@@ -430,13 +546,21 @@ async function triggerIncidentReport(metrics, windowMetrics) {
       analysis_window_sec: 3.0,
       person_count: metrics.person_count || 1
     },
-    evidence: evidence,
+    evidence: evidence.map(({ ratio, ...e }) => e),
     passed_count: evidence.filter(e => e.passed).length,
     reasons: reasons,
     user_agent: navigator.userAgent
   };
 
   const isRecording = !!segRecorder && segRecorder.state === "recording";
+  const composite = isRecording && segComposite;
+  if (composite) metadata.evidence_layout = "side_by_side";
+
+  // 녹화 화면 오른쪽 패널: 판정 당시 값을 고정 표시 + 그래프에 감지 시점 표시
+  const tNow = performance.now();
+  alertState = { incident_id: metadata.incident_id, t: tNow, until: tNow + ALERT_HOLD_MS,
+                 score: windowMetrics.avg_score, evidence };
+  detectionMarks.push(tNow);
   showBanner("🚨 [춤 행위 적발] 관제 센터로 전송 중...", "danger", 4000);
 
   // (1) 즉시 기록 (영상 여부와 무관)
@@ -446,7 +570,8 @@ async function triggerIncidentReport(metrics, windowMetrics) {
   // (2) 현재 세그먼트(감지 시점 포함)가 끝나면 직전 세그먼트와 함께 영상 첨부
   // 세그먼트 종료까지 POST_ROLL_MS 보다 많이 남았으면 POST_ROLL_MS 후 조기 마감
   // 판정 근거 패널은 서버가 확정한 사건 ID로 미리 그려 둔다
-  const panelPromise = reportPromise.then(id =>
+  // 좌우 합성 녹화 중이면 패널이 이미 영상에 들어 있으므로 PNG 패널 불필요
+  const panelPromise = composite ? reportPromise.then(() => null) : reportPromise.then(id =>
     window.DanceWatchPanel
       ? window.DanceWatchPanel.render({ ...metadata, incident_id: id || metadata.incident_id }).catch(() => null)
       : null
@@ -462,24 +587,37 @@ async function triggerIncidentReport(metrics, windowMetrics) {
 }
 
 // 판정 근거 기준값 (README "춤 판정의 5대 객관적 근거" 표와 동일)
+// th: 판정 기준값 (그래프에서 기준선 = 값 / th = 1.0)
 const EVIDENCE_CRITERIA = [
-  { key: "energy", label: "운동 에너지 지표", threshold: "50점 이상",
-    value: wm => wm.avg_score, display: v => `${Math.round(v)}점`, pass: v => v >= 50 },
-  { key: "periodicity", label: "리듬 주기성", threshold: "50% 이상",
-    value: wm => wm.evidence?.periodicity ?? 0, display: v => `${Math.round(v * 100)}%`, pass: v => v >= 0.5 },
-  { key: "arm_span", label: "사지 가동 범위", threshold: "몸통 길이의 1.25배 이상",
-    value: wm => wm.evidence?.arm_span_ratio ?? 0, display: v => `${v.toFixed(2)}배`, pass: v => v >= 1.25 },
-  { key: "sustained", label: "시간적 지속성", threshold: "3.0초 이상 연속",
-    value: wm => wm.evidence?.motion_streak_sec ?? 0, display: v => `${v.toFixed(1)}초`, pass: v => v >= 3.0 },
-  { key: "anti_shake", label: "카메라 흔들림 면역 (사지 독립 가동율)", threshold: "50% 이상",
-    value: wm => wm.evidence?.limb_independence ?? 0, display: v => `${Math.round(v * 100)}%`, pass: v => v >= 0.5 }
+  { key: "energy", label: "운동 에너지 지표", short: "운동 에너지", threshold: "50점 이상", th: 50,
+    value: wm => wm.avg_score, display: v => `${Math.round(v)}점` },
+  { key: "periodicity", label: "리듬 주기성", short: "리듬 주기성", threshold: "50% 이상", th: 0.5,
+    value: wm => wm.evidence?.periodicity ?? 0, display: v => `${Math.round(v * 100)}%` },
+  { key: "arm_span", label: "사지 가동 범위", short: "사지 가동 범위", threshold: "몸통의 1.25배", th: 1.25,
+    value: wm => wm.evidence?.arm_span_ratio ?? 0, display: v => `${v.toFixed(2)}배` },
+  { key: "sustained", label: "시간적 지속성", short: "동작 지속 시간", threshold: "3.0초 연속", th: 3.0,
+    value: wm => wm.evidence?.motion_streak_sec ?? 0, display: v => `${v.toFixed(1)}초` },
+  { key: "anti_shake", label: "카메라 흔들림 면역 (사지 독립 가동율)", short: "사지 독립성 (흔들림 면역)",
+    threshold: "50% 이상", th: 0.5,
+    value: wm => wm.evidence?.limb_independence ?? 0, display: v => `${Math.round(v * 100)}%` }
 ];
 
 function buildEvidence(windowMetrics) {
   return EVIDENCE_CRITERIA.map(c => {
     const v = Number(c.value(windowMetrics)) || 0;
-    return { key: c.key, label: c.label, value: v, display: c.display(v), threshold: c.threshold, passed: c.pass(v) };
+    return { key: c.key, label: c.label, short: c.short, value: v, display: c.display(v),
+             threshold: c.threshold, passed: v >= c.th, ratio: v / c.th };
   });
+}
+
+// 그래프용 지표 기록 (10Hz, 최근 HISTORY_SEC 초)
+function recordEvidenceSample(ts, evidence, score) {
+  latestEvidence = evidence;
+  latestScore = score;
+  if (ts - lastHistoryT < 100) return;
+  lastHistoryT = ts;
+  evidenceHistory.push({ t: ts, n: evidence.map(e => e.ratio) });
+  while (evidenceHistory.length && ts - evidenceHistory[0].t > HISTORY_SEC * 1000) evidenceHistory.shift();
 }
 
 // 6. 메인 비전 분석 루프
@@ -508,6 +646,7 @@ async function loop() {
     const wm = result.windowMetrics;
     const metrics = result.metrics;
     const score = Math.round(wm.avg_score);
+    recordEvidenceSample(timestamp, buildEvidence(wm), score);
 
     // UI 게이지 갱신
     scoreText.textContent = `${score} / 100`;

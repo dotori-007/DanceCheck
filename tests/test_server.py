@@ -119,7 +119,8 @@ class IncidentTests(ServerTestBase):
         r = self.post_incident({"incident_id": "INC-BIG"}, big)
         self.assertEqual(r.status_code, 201, r.text)
         files = os.listdir(main.INCIDENTS_DIR)
-        self.assertEqual(video_size(os.path.join(main.INCIDENTS_DIR, files[0])), (640, 360))
+        # 높이 480 기준으로 축소 (판정 근거 글씨가 읽히는 크기 유지)
+        self.assertEqual(video_size(os.path.join(main.INCIDENTS_DIR, files[0])), (854, 480))
 
     def test_broken_video_still_keeps_record(self):
         broken = os.path.join(self.tmp, "broken.webm")
@@ -248,7 +249,7 @@ def video_size(path: str):
     return int(m.group(1)), int(m.group(2))
 
 
-def make_png(path: str, size: str = "1280x620") -> None:
+def make_png(path: str, size: str = "420x480") -> None:
     import imageio_ffmpeg
     subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
@@ -279,14 +280,14 @@ class EvidencePanelTests(ServerTestBase):
             for f in files.values():
                 f[1].close()
 
-    def test_panel_is_stacked_under_video(self):
+    def test_panel_is_placed_right_of_video(self):
         r = self.post_with_panel(self.clip)
         self.assertEqual(r.status_code, 201, r.text)
         files = os.listdir(main.INCIDENTS_DIR)
         self.assertEqual(len(files), 1, files)  # 패널 PNG 등 임시 파일 정리됨
         w, h = video_size(os.path.join(main.INCIDENTS_DIR, files[0]))
-        self.assertEqual(w, 640)
-        self.assertEqual(h, 360 + 310)  # 1280x620 패널을 폭 640에 맞춰 축소 → 높이 310
+        self.assertEqual(h, 360)
+        self.assertAlmostEqual(w, 640 + 315, delta=2)  # 420x480 패널을 높이 360에 맞춰 축소 → 폭 315
         self.assertGreater(probe_duration(os.path.join(main.INCIDENTS_DIR, files[0])), 0.8)
         record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
         self.assertTrue(record["evidence_overlay"])
@@ -303,7 +304,24 @@ class EvidencePanelTests(ServerTestBase):
         self.assertTrue(record["evidence_overlay"])
         files = os.listdir(main.INCIDENTS_DIR)
         w, h = video_size(os.path.join(main.INCIDENTS_DIR, files[0]))
-        self.assertEqual((w, h), (360, 640 + 174))
+        # 360x640 → 높이 480 으로 축소 (270x480) + 패널 420x480
+        self.assertEqual(h, 480)
+        self.assertAlmostEqual(w, 270 + 420, delta=2)
+
+    def test_side_by_side_layout_is_recorded(self):
+        meta = {"incident_id": "INC-SBS", "evidence_layout": "side_by_side"}
+        r = self.post_incident(meta, self.clip)
+        self.assertEqual(r.status_code, 201, r.text)
+        record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
+        self.assertEqual(record["evidence_layout"], "side_by_side")
+        self.assertTrue(record["evidence_overlay"])
+
+    def test_unknown_layout_is_ignored(self):
+        r = self.post_incident({"incident_id": "INC-X", "evidence_layout": "<b>x</b>"}, self.clip)
+        self.assertEqual(r.status_code, 201, r.text)
+        record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
+        self.assertIsNone(record["evidence_layout"])
+        self.assertFalse(record["evidence_overlay"])
 
     def test_without_panel_has_no_overlay(self):
         r = self.post_incident({"incident_id": "INC-N"}, self.clip)

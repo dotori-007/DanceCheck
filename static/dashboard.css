@@ -531,7 +531,8 @@ body {
 .evidence-video-wrap video {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  /* 증거 영상은 [영상 | 판정 근거] 좌우 합성이므로 잘리지 않게 전체 표시 */
+  object-fit: contain;
 }
 
 /* 정량 근거 패널 */
