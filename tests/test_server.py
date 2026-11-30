@@ -373,6 +373,54 @@ class CameraLiveTests(ServerTestBase):
         self.assertNotIn("CAM-S", mgr.cameras)
 
 
+class ExportTests(ServerTestBase):
+    """증거 영상 개별 다운로드 / 전체 ZIP 내보내기 (서버에서 attachment 로 전송)"""
+
+    def setUp(self):
+        super().setUp()
+        self.clip = os.path.join(self.tmp, "clip.webm")
+        make_clip(self.clip, "320x240", "green", 1.0)
+
+    def make_incident(self, inc_id):
+        r = self.post_incident({"incident_id": inc_id, "camera_id": "CAM-07"}, self.clip)
+        self.assertIn(r.status_code, (200, 201), r.text)
+        return r.json()["incident_id"]
+
+    def test_download_returns_attachment(self):
+        inc = self.make_incident("INC-EXP-1")
+        r = self.client.get(f"/api/incidents/{inc}/download")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("attachment", r.headers["content-disposition"])
+        self.assertIn(f"{inc}.mp4", r.headers["content-disposition"])
+        self.assertGreater(len(r.content), 1000)
+
+    def test_download_missing_file_404(self):
+        inc = self.make_incident("INC-EXP-2")
+        for name in os.listdir(main.INCIDENTS_DIR):
+            os.remove(os.path.join(main.INCIDENTS_DIR, name))
+        self.assertEqual(self.client.get(f"/api/incidents/{inc}/download").status_code, 404)
+        self.assertEqual(self.client.get("/api/incidents/NOPE/download").status_code, 404)
+
+    def test_export_zip_contains_videos_and_report(self):
+        import io
+        import zipfile
+        a = self.make_incident("INC-EXP-3")
+        r = self.client.post("/api/incidents/report", json={"incident_id": "INC-EXP-4", "video_expected": False})
+        b = r.json()["incident_id"]
+        r = self.client.get("/api/incidents/export.zip")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers["content-type"], "application/zip")
+        self.assertIn("attachment", r.headers["content-disposition"])
+        self.assertEqual(r.headers["x-videos-included"], "1")
+        self.assertEqual(r.headers["x-videos-missing"], "1")
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            names = zf.namelist()
+            self.assertIn(f"evidence_videos/{a}_CAM-07.mp4", names)
+            report = json.loads(zf.read("DanceWatch_Surveillance_Report.json"))
+        self.assertEqual(report["total_incidents"], 2)
+        self.assertEqual(report["videos_missing"], [b])
+
+
 class DeleteTokenTests(ServerTestBase):
     def test_delete_open_without_token_configured(self):
         self.assertEqual(self.client.delete("/api/incidents").status_code, 200)

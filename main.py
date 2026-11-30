@@ -7,12 +7,15 @@ import shutil
 import socket
 import datetime
 import ipaddress
+import tempfile
+import zipfile
 from typing import List, Optional, Dict, Any, Set
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request, Header, BackgroundTasks, Body
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -736,6 +739,74 @@ async def create_incident(
         "incident_id": incident_id,
         "video_status": "processing"
     }
+
+def incident_video_path(record: Dict[str, Any]) -> Optional[str]:
+    """사건 기록의 video_url → 증거 폴더 안의 실제 파일 경로 (없거나 폴더 밖이면 None)"""
+    url = record.get("video_url") or ""
+    if not url.startswith("/static/incidents/"):
+        return None
+    name = os.path.basename(url)
+    path = os.path.join(INCIDENTS_DIR, name)
+    return path if name and os.path.isfile(path) else None
+
+
+# --- 증거 영상 개별 다운로드 (모든 브라우저에서 '저장'되도록 attachment 로 전송) ---
+@app.get("/api/incidents/{incident_id}/download")
+async def download_incident_video(incident_id: str):
+    record = await find_incident(sanitize_id(incident_id))
+    if not record:
+        raise HTTPException(status_code=404, detail="해당 사건 기록이 없습니다.")
+    path = incident_video_path(record)
+    if not path:
+        raise HTTPException(status_code=404, detail="증거 영상 파일이 없습니다 (처리 중이거나 서버 재시작으로 삭제됨).")
+    ext = os.path.splitext(path)[1] or ".mp4"
+    return FileResponse(path, filename=f"{record['incident_id']}{ext}",
+                        content_disposition_type="attachment")
+
+
+# --- 전체 증거 ZIP 내보내기 (서버에서 압축해 attachment 로 전송) ---
+@app.get("/api/incidents/export.zip")
+async def export_incidents_zip():
+    async with incident_lock:
+        records = _read_incidents()
+
+    def build_zip() -> tuple:
+        fd, tmp_path = tempfile.mkstemp(prefix="dancewatch_", suffix=".zip")
+        os.close(fd)
+        included, missing = [], []
+        with zipfile.ZipFile(tmp_path, "w") as zf:
+            for r in records:
+                path = incident_video_path(r)
+                if path:
+                    arcname = f"evidence_videos/{r['incident_id']}_{r.get('camera_id', 'CAM')}{os.path.splitext(path)[1]}"
+                    # MP4 는 이미 압축된 형식이라 재압축하지 않음 (CPU 절약)
+                    zf.write(path, arcname, compress_type=zipfile.ZIP_STORED)
+                    included.append(r["incident_id"])
+                else:
+                    missing.append(r["incident_id"])
+            report = {
+                "export_date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "total_incidents": len(records),
+                "videos_included": len(included),
+                "videos_missing": missing,
+                "incidents": records,
+            }
+            zf.writestr("DanceWatch_Surveillance_Report.json",
+                        json.dumps(report, ensure_ascii=False, indent=2),
+                        compress_type=zipfile.ZIP_DEFLATED)
+        return tmp_path, len(included), len(missing)
+
+    tmp_path, n_included, n_missing = await asyncio.to_thread(build_zip)
+    filename = f"DanceWatch_Evidence_Archive_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    return FileResponse(
+        tmp_path,
+        media_type="application/zip",
+        filename=filename,
+        content_disposition_type="attachment",
+        headers={"X-Videos-Included": str(n_included), "X-Videos-Missing": str(n_missing)},
+        background=BackgroundTask(remove_quietly, tmp_path),
+    )
+
 
 @app.get("/api/incidents")
 async def get_incidents(limit: int = 50):

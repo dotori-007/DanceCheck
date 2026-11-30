@@ -332,11 +332,15 @@ function handleIncidentUpdate(incident) {
   }
 }
 
+const SERVER_MISSING_TEXT = "⚠️ 서버 재시작으로 영상 만료 (이 브라우저 기록만 남음)";
 const VIDEO_STATUS_TEXT = {
   pending: "🎥 증거 영상 녹화 중...",
   processing: "⚙️ 증거 영상 처리 중...",
   none: "증거 영상 없음",
 };
+function videoNote(item) {
+  return item._server_missing ? SERVER_MISSING_TEXT : (VIDEO_STATUS_TEXT[item.video_status] || "");
+}
 
 // 6. 사건 목록 렌더링
 function renderIncidentsList() {
@@ -361,7 +365,7 @@ function renderIncidentsList() {
         <span class="incident-score-badge">${Math.round(Number(item.dance_score) || 0)}점</span>
       </div>
       <div class="incident-time">🕒 ${escapeHtml(item.timestamp)}</div>
-      <div class="incident-reason-preview">${escapeHtml(incidentSummary(item))}${VIDEO_STATUS_TEXT[item.video_status] ? ` · ${escapeHtml(VIDEO_STATUS_TEXT[item.video_status])}` : ""}</div>
+      <div class="incident-reason-preview">${escapeHtml(incidentSummary(item))}${videoNote(item) ? ` · ${escapeHtml(videoNote(item))}` : ""}</div>
     `;
 
     card.addEventListener("click", () => openEvidenceModal(item));
@@ -387,14 +391,16 @@ function openEvidenceModal(item) {
 
   // 비디오 로드
   evidenceVideo.poster = "";
-  evidenceVideo.title = VIDEO_STATUS_TEXT[item.video_status] || "";
-  btnDownloadEvidence.style.visibility = item.video_url ? "visible" : "hidden";
-  if (item.video_url && !evidenceVideo.src.endsWith(item.video_url)) {
+  evidenceVideo.title = videoNote(item);
+  const canDownload = !!item.video_url && !item._server_missing;
+  btnDownloadEvidence.style.visibility = canDownload ? "visible" : "hidden";
+  // 서버가 Content-Disposition: attachment 로 내려주므로 iOS/모바일에서도 '저장'됨
+  btnDownloadEvidence.href = canDownload ? `/api/incidents/${encodeURIComponent(item.incident_id)}/download` : "#";
+  btnDownloadEvidence.download = canDownload ? `${item.incident_id}.${videoExt(item.video_url)}` : "";
+  if (canDownload && !evidenceVideo.src.endsWith(item.video_url)) {
     evidenceVideo.src = item.video_url;
-    btnDownloadEvidence.href = item.video_url;
-    btnDownloadEvidence.download = `${item.incident_id}.${videoExt(item.video_url)}`;
     evidenceVideo.play().catch(() => {});
-  } else if (!item.video_url) {
+  } else if (!canDownload) {
     evidenceVideo.removeAttribute("src");
     evidenceVideo.load();
   }
@@ -427,7 +433,9 @@ function openEvidenceModal(item) {
   if (item.includes_pre_roll) {
     reasons.unshift("증거 영상: 감지 이전 장면 포함 (직전 세그먼트 연결)");
   }
-  if (VIDEO_STATUS_TEXT[item.video_status]) {
+  if (item._server_missing) {
+    reasons.unshift(SERVER_MISSING_TEXT);
+  } else if (VIDEO_STATUS_TEXT[item.video_status]) {
     reasons.unshift(`${VIDEO_STATUS_TEXT[item.video_status]} (완료되면 자동으로 표시됩니다)`);
   }
   if (item.evidence_overlay) {
@@ -454,12 +462,7 @@ function downloadCurrentIncidentJson() {
   if (!currentSelectedIncident) return;
   const jsonStr = JSON.stringify(currentSelectedIncident, null, 2);
   const blob = new Blob([jsonStr], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${currentSelectedIncident.incident_id}_Evidence_Report.json`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerDownload(URL.createObjectURL(blob), `${currentSelectedIncident.incident_id}_Evidence_Report.json`);
 }
 
 // 로컬스토리지 영구 캐시 동기화 (Render 슬립/재시작 대비)
@@ -491,7 +494,8 @@ async function fetchIncidents() {
       serverData.forEach(item => map.set(item.incident_id, item));
       cached.forEach(item => {
         if (!map.has(item.incident_id)) {
-          map.set(item.incident_id, item);
+          // 서버에 없는 기록(서버 재시작으로 삭제됨): 영상은 더 이상 받을 수 없음
+          map.set(item.incident_id, { ...item, _server_missing: true });
         }
       });
       incidentsData = Array.from(map.values()).sort((a, b) => {
@@ -533,81 +537,47 @@ async function clearAllIncidents() {
 }
 
 // 9. 전체 사건 및 비디오 일괄 ZIP 내보내기 (Export All Evidence)
+// 파일 다운로드 트리거 (DOM 에 붙여 클릭해야 Firefox/Safari 에서도 동작)
+function triggerDownload(href, filename) {
+  const a = document.createElement("a");
+  a.href = href;
+  if (filename) a.download = filename;
+  a.rel = "noopener";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    if (href.startsWith("blob:")) URL.revokeObjectURL(href);
+  }, 4000);
+}
+
+// 전체 증거 ZIP: 서버가 직접 압축해 attachment 로 내려줌 (브라우저 메모리/라이브러리 불필요)
 async function exportAllEvidenceZip() {
-  if (incidentsData.length === 0) {
-    alert("내보낼 춤 적발 기록이 없습니다.");
-    return;
-  }
-
-  if (typeof JSZip === "undefined") {
-    // JSZip 로드 실패 시 순수 JSON 다운로드로 fallback
-    const jsonBlob = new Blob([JSON.stringify(incidentsData, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(jsonBlob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `DanceWatch_Surveillance_Report_${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    return;
-  }
-
   const origText = exportBtnLabel.textContent;
   btnExportAll.disabled = true;
-
+  exportBtnLabel.textContent = "서버에서 ZIP 생성 중...";
   try {
-    const zip = new JSZip();
-    const folder = zip.folder("evidence_videos");
-
-    // 1. 전체 판정 메타데이터 JSON
-    const reportData = {
-      export_date: new Date().toLocaleString("ko-KR"),
-      total_incidents: incidentsData.length,
-      incidents: incidentsData
-    };
-    zip.file("DanceWatch_Surveillance_Report.json", JSON.stringify(reportData, null, 2));
-
-    // 2. 비디오 파일 수집
-    let successCount = 0;
-    for (let i = 0; i < incidentsData.length; i++) {
-      const item = incidentsData[i];
-      exportBtnLabel.textContent = `영상 수집 중 (${i + 1}/${incidentsData.length})...`;
-
-      if (item.video_url) {
-        try {
-          const res = await fetch(item.video_url);
-          if (res.ok) {
-            const blob = await res.blob();
-            folder.file(`${item.incident_id}_${item.camera_id}.${videoExt(item.video_url)}`, blob);
-            successCount++;
-          }
-        } catch (e) {
-          console.warn("비디오 다운로드 스킵:", item.incident_id, e);
-        }
-      }
+    const res = await fetch("/api/incidents?limit=1000", { cache: "no-store" });
+    const serverItems = res.ok ? await res.json() : [];
+    if (serverItems.length === 0) {
+      alert("서버에 저장된 춤 적발 기록이 없습니다.\n(Render 무료 서버는 재시작/재배포 시 기록과 영상이 삭제됩니다.)");
+      return;
     }
-
-    exportBtnLabel.textContent = "ZIP 압축 생성 중...";
-    const content = await zip.generateAsync({ type: "blob" });
-
-    const timestamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-    const downloadUrl = URL.createObjectURL(content);
-    const a = document.createElement("a");
-    a.href = downloadUrl;
-    a.download = `DanceWatch_Evidence_Archive_${timestamp}.zip`;
-    a.click();
-    URL.revokeObjectURL(downloadUrl);
-
-    exportBtnLabel.textContent = "✓ 내보내기 완료!";
+    triggerDownload("/api/incidents/export.zip");
+    const missing = serverItems.filter(i => i.video_status !== "ready" && i.video_status !== "raw").length;
+    exportBtnLabel.textContent = "✓ 다운로드 시작됨";
+    if (missing > 0) {
+      console.info(`영상이 없는 기록 ${missing}건은 JSON 보고서에만 포함됩니다.`);
+    }
+  } catch (err) {
+    console.error("일괄 내보내기 실패:", err);
+    alert("내보내기 중 오류가 발생했습니다: " + (err.message || err));
+  } finally {
     setTimeout(() => {
       exportBtnLabel.textContent = origText;
       btnExportAll.disabled = false;
     }, 2500);
-
-  } catch (err) {
-    console.error("일괄 내보내기 실패:", err);
-    alert("내보내기 중 오류가 발생했습니다: " + err.message);
-    exportBtnLabel.textContent = origText;
-    btnExportAll.disabled = false;
   }
 }
 
