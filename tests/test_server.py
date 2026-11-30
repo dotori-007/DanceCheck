@@ -106,11 +106,31 @@ class IncidentTests(ServerTestBase):
     def test_single_segment_converted_to_mp4(self):
         r = self.post_incident({"incident_id": "INC-1"}, self.clip_b)
         self.assertEqual(r.status_code, 201, r.text)
-        self.assertTrue(r.json()["video_url"].endswith(".mp4"))
         files = os.listdir(main.INCIDENTS_DIR)
         self.assertEqual(len(files), 1, files)  # 원본(raw) 파일은 정리됨
         record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
+        self.assertTrue(record["video_url"].endswith(".mp4"))
+        self.assertEqual(record["video_status"], "ready")
         self.assertFalse(record["includes_pre_roll"])
+
+    def test_large_video_is_downscaled(self):
+        big = os.path.join(self.tmp, "big.webm")
+        make_clip(big, "1280x720", "blue", 1.0)
+        r = self.post_incident({"incident_id": "INC-BIG"}, big)
+        self.assertEqual(r.status_code, 201, r.text)
+        files = os.listdir(main.INCIDENTS_DIR)
+        self.assertEqual(video_size(os.path.join(main.INCIDENTS_DIR, files[0])), (640, 360))
+
+    def test_broken_video_still_keeps_record(self):
+        broken = os.path.join(self.tmp, "broken.webm")
+        with open(broken, "wb") as f:
+            f.write(b"not a video")
+        r = self.post_incident({"incident_id": "INC-BROKEN"}, broken)
+        self.assertEqual(r.status_code, 201, r.text)
+        record = json.load(open(main.INCIDENTS_FILE_PATH, encoding="utf-8"))[0]
+        self.assertEqual(record["incident_id"], "INC-BROKEN")
+        self.assertEqual(record["video_status"], "raw")
+
 
     def test_previous_segment_is_joined_before_detection_segment(self):
         r = self.post_incident({"incident_id": "INC-2"}, self.clip_b, prev_path=self.clip_a)
@@ -151,6 +171,72 @@ class IncidentTests(ServerTestBase):
             r = self.client.post("/api/incidents", data={"metadata": "[1,2]"},
                                  files={"video": ("c.webm", f, "video/webm")})
         self.assertEqual(r.status_code, 400)
+
+
+class TwoStepIncidentTests(ServerTestBase):
+    """춤 감지 즉시 기록 → 녹화 완료 후 영상 첨부"""
+
+    def setUp(self):
+        super().setUp()
+        self.clip = os.path.join(self.tmp, "clip.webm")
+        make_clip(self.clip, "640x360", "blue", 1.0)
+
+    def recv_type(self, ws, msg_type, limit=10):
+        for _ in range(limit):
+            msg = ws.receive_json()
+            if msg.get("type") == msg_type:
+                return msg
+        self.fail(f"{msg_type} 메시지를 받지 못함")
+
+    def test_report_records_and_alerts_immediately(self):
+        with self.client.websocket_connect("/ws/surveillance?role=dashboard") as dash:
+            self.recv_type(dash, "initial_cameras")
+            r = self.client.post("/api/incidents/report", json={
+                "incident_id": "INC-CAM-01-123456", "camera_id": "CAM-01", "dance_score": 71,
+                "evidence": [{"key": "energy", "passed": True}]})
+            self.assertEqual(r.status_code, 201, r.text)
+            alert = self.recv_type(dash, "incident_alert")
+            self.assertEqual(alert["incident"]["incident_id"], "INC-CAM-01-123456")
+            self.assertEqual(alert["incident"]["video_status"], "pending")
+        records = self.client.get("/api/incidents").json()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["dance_score"], 71.0)
+
+    def test_attach_video_updates_record(self):
+        incident_id = self.client.post("/api/incidents/report", json={"incident_id": "INC-A"}).json()["incident_id"]
+        with self.client.websocket_connect("/ws/surveillance?role=dashboard") as dash:
+            self.recv_type(dash, "initial_cameras")
+            with open(self.clip, "rb") as f:
+                r = self.client.post(f"/api/incidents/{incident_id}/video",
+                                     files={"video": ("c.webm", f, "video/webm")})
+            self.assertEqual(r.status_code, 202, r.text)
+            self.assertEqual(self.recv_type(dash, "incident_update")["incident"]["video_status"], "processing")
+            done = self.recv_type(dash, "incident_update")["incident"]
+            self.assertEqual(done["video_status"], "ready")
+            self.assertTrue(done["video_url"].endswith(".mp4"))
+        self.assertEqual(len(self.client.get("/api/incidents").json()), 1)
+
+    def test_report_without_video(self):
+        r = self.client.post("/api/incidents/report", json={"incident_id": "INC-NV", "video_expected": False})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(self.client.get("/api/incidents").json()[0]["video_status"], "none")
+
+    def test_attach_to_unknown_incident_is_404(self):
+        with open(self.clip, "rb") as f:
+            r = self.client.post("/api/incidents/INC-NOPE/video", files={"video": ("c.webm", f, "video/webm")})
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(os.listdir(main.INCIDENTS_DIR), [])
+
+    def test_duplicate_report_ids_do_not_overwrite(self):
+        a = self.client.post("/api/incidents/report", json={"incident_id": "INC-D"}).json()["incident_id"]
+        b = self.client.post("/api/incidents/report", json={"incident_id": "INC-D"}).json()["incident_id"]
+        self.assertNotEqual(a, b)
+        self.assertEqual(len(self.client.get("/api/incidents").json()), 2)
+
+    def test_app_code_is_not_cached(self):
+        for path in ["/dashboard", "/camera", "/static/camera.js", "/static/dashboard.js"]:
+            r = self.client.get(path)
+            self.assertIn("no-cache", r.headers.get("cache-control", ""), path)
 
 
 def video_size(path: str):

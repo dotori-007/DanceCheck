@@ -4,7 +4,7 @@
  * 
  * 기능:
  * 1. 온디바이스 MediaPipe 포즈 인식 및 3초 롤링 윈도우 판정 (poseEngine.js)
- * 2. 관제 센터 WebSocket 연결: 초당 10프레임 라이브 영상(스켈레톤 포함) + 1초 주기 상태 하트비트
+ * 2. 관제 센터 WebSocket 연결: 1초 주기 상태 하트비트 + 라이브 썸네일(스켈레톤 포함, 1fps)
  * 3. 5초 단위 완결 세그먼트 연속 녹화 (직전 세그먼트 보관 → 감지 이전 장면 포함)
  * 4. 춤 감지 시 백엔드 /api/incidents 로 증거 영상 및 정량 근거 지표 자동 업로드
  */
@@ -55,11 +55,9 @@ const POST_ROLL_MS = 2000;   // 감지 이후 최소 녹화 시간
 let lastIncidentUploadTime = 0;
 const INCIDENT_COOLDOWN_MS = 10000; // 동일 사건 중복 업로드 방지 쿨다운 (10초)
 
-// 라이브 프레임 전송 (WebSocket 연결 시 초당 10프레임, HTTP 폴백은 하트비트에 1fps 썸네일)
-const FRAME_INTERVAL_MS = 100;
-const FRAME_WIDTH = 360;
-const FRAME_QUALITY = 0.55;
-const MAX_WS_BUFFER = 256 * 1024; // 전송 대기량이 쌓이면 프레임 건너뜀 (느린 회선 보호)
+// 라이브 썸네일: 서버 부하를 줄이기 위해 하트비트(1초)에 실어 1fps 로 전송
+const FRAME_WIDTH = 320;
+const FRAME_QUALITY = 0.5;
 const offscreenCanvas = document.createElement("canvas");
 offscreenCanvas.width = FRAME_WIDTH;
 offscreenCanvas.height = 203;
@@ -178,9 +176,11 @@ function startSegment() {
 
     // 사건이 대기 중이면 [직전 세그먼트 + 방금 완성된 세그먼트]를 증거로 업로드
     if (pendingIncident && blob.size > 0) {
-      const { metadata, prevBlob, panelPromise } = pendingIncident;
+      const { prevBlob, reportPromise, panelPromise } = pendingIncident;
       pendingIncident = null;
-      panelPromise.then(panelBlob => uploadIncident(metadata, blob, prevBlob, panelBlob));
+      Promise.all([reportPromise, panelPromise]).then(([incidentId, panelBlob]) => {
+        if (incidentId) uploadIncidentVideo(incidentId, blob, prevBlob, panelBlob);
+      });
     }
     if (blob.size > 0) lastSegmentBlob = blob;
 
@@ -252,15 +252,6 @@ function isWsOpen() {
   return isWsConnected && ws && ws.readyState === WebSocket.OPEN;
 }
 
-// 라이브 프레임 스트리밍 (WebSocket 전용)
-function sendFrameTick() {
-  if (isPageHidden || !isWsOpen()) return;
-  if (ws.bufferedAmount > MAX_WS_BUFFER) return;
-  const frame = captureFrame(FRAME_QUALITY);
-  if (frame) ws.send(JSON.stringify({ type: "frame", data: frame }));
-}
-setInterval(sendFrameTick, FRAME_INTERVAL_MS);
-
 function buildHeartbeat(includeThumbnail) {
   const paused = isPageHidden;
   return {
@@ -270,14 +261,14 @@ function buildHeartbeat(includeThumbnail) {
     status: paused ? "paused" : currentCamState.statusStr,
     score: paused ? 0 : currentCamState.score,
     metrics: paused ? { verdict: "카메라 화면 꺼짐 / 백그라운드 (감시 일시정지)" } : currentCamState.metrics,
-    thumbnail: includeThumbnail && !paused ? captureFrame(0.45) : null
+    thumbnail: includeThumbnail && !paused ? captureFrame(FRAME_QUALITY) : null
   };
 }
 
 function sendHeartbeatTick() {
-  // 1순위: WebSocket (라이브 프레임이 따로 가므로 썸네일 생략)
+  // 1순위: WebSocket
   if (isWsOpen()) {
-    ws.send(JSON.stringify(buildHeartbeat(false)));
+    ws.send(JSON.stringify(buildHeartbeat(true)));
   } else {
     const payload = buildHeartbeat(true);
     // 2순위: WebSocket 미연결 시 HTTP POST 폴링으로 전송 (호스팅/방화벽 대비)
@@ -320,23 +311,89 @@ window.addEventListener("pagehide", () => {
   announcePause();
 });
 
-// 5. 춤 감지 시 5초 증거 영상 및 근거 업로드
+// 5. 춤 감지 → (1) 즉시 관제 센터에 사건 기록 → (2) 녹화가 끝나면 증거 영상 첨부
+let bannerTimer = null;
+function showBanner(text, kind = "danger", ms = 4000) {
+  alertBanner.textContent = text;
+  alertBanner.style.display = "block";
+  alertBanner.style.background = kind === "ok" ? "#047857" : kind === "warn" ? "#b45309" : "";
+  statusDot.className = kind === "danger" ? "status-dot danger" : statusDot.className;
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => {
+    alertBanner.style.display = "none";
+    if (isWsConnected) statusDot.className = "status-dot live";
+  }, ms);
+}
+
+async function postWithRetry(url, makeOptions, attempts = 3) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, makeOptions());
+      if (res.ok) return res;
+      lastErr = new Error(`HTTP ${res.status}`);
+      if (res.status >= 400 && res.status < 500) break; // 요청 자체 문제는 재시도 무의미
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise(r => setTimeout(r, 1000 * (i + 1)));
+  }
+  throw lastErr;
+}
+
+// (1) 사건 기록: 영상 녹화/변환을 기다리지 않음
+async function reportIncident(metadata, videoExpected) {
+  try {
+    const res = await postWithRetry("/api/incidents/report", () => ({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...metadata, video_expected: videoExpected })
+    }));
+    const result = await res.json();
+    showBanner(videoExpected
+      ? "🚨 [춤 행위 적발] 관제 센터에 기록됨 · 증거 영상 녹화 중..."
+      : "🚨 [춤 행위 적발] 관제 센터에 기록됨 (이 기기는 영상 녹화 미지원)", "danger", 4000);
+    return result.incident_id;
+  } catch (err) {
+    console.error("사건 기록 전송 실패:", err);
+    showBanner(`⚠️ 관제 센터 기록 전송 실패 (${err.message || err}) - 네트워크 확인`, "warn", 6000);
+    return null;
+  }
+}
+
+// (2) 증거 영상 첨부 (서버가 백그라운드에서 MP4 변환 + 판정 근거 패널 합성)
+async function uploadIncidentVideo(incidentId, videoBlob, prevBlob, panelBlob) {
+  const makeForm = () => {
+    const formData = new FormData();
+    const ext = (videoBlob.type || "").includes("mp4") ? "mp4" : "webm";
+    formData.append("video", videoBlob, `${incidentId}.${ext}`);
+    if (prevBlob && prevBlob.size > 0) {
+      const prevExt = (prevBlob.type || "").includes("mp4") ? "mp4" : "webm";
+      formData.append("video_prev", prevBlob, `${incidentId}_prev.${prevExt}`);
+    }
+    if (panelBlob && panelBlob.size > 0) {
+      formData.append("panel", panelBlob, `${incidentId}_panel.png`);
+    }
+    return formData;
+  };
+  try {
+    await postWithRetry(`/api/incidents/${encodeURIComponent(incidentId)}/video`, () => ({
+      method: "POST",
+      body: makeForm()
+    }));
+    showBanner("✅ 증거 영상 전송 완료 (관제 센터에서 처리 중)", "ok", 3000);
+  } catch (err) {
+    console.error("증거 영상 업로드 실패:", err);
+    showBanner(`⚠️ 증거 영상 전송 실패 (${err.message || err}) - 사건 기록은 남아 있음`, "warn", 6000);
+  }
+}
+
 async function triggerIncidentReport(metrics, windowMetrics) {
   const now = Date.now();
   if (now - lastIncidentUploadTime < INCIDENT_COOLDOWN_MS) {
     return; // 쿨다운 중
   }
   lastIncidentUploadTime = now;
-
-  // 배너 표시
-  alertBanner.textContent = "🚨 [춤 행위 적발] 증거 영상 녹화 완료 후 관제실로 전송합니다...";
-  alertBanner.style.display = "block";
-  statusDot.className = "status-dot danger";
-
-  setTimeout(() => {
-    alertBanner.style.display = "none";
-    if (isWsConnected) statusDot.className = "status-dot live";
-  }, 4000);
 
   // 판정 근거 5종: 실제 측정값과 기준값을 그대로 기록 (충족/미충족 모두 보고)
   const evidence = buildEvidence(windowMetrics);
@@ -374,18 +431,22 @@ async function triggerIncidentReport(metrics, windowMetrics) {
     user_agent: navigator.userAgent
   };
 
-  if (!segRecorder || segRecorder.state !== "recording") {
-    console.warn("녹화 중인 세그먼트가 없어 증거 영상 없이 보고할 수 없습니다.");
-    return;
-  }
+  const isRecording = !!segRecorder && segRecorder.state === "recording";
+  showBanner("🚨 [춤 행위 적발] 관제 센터로 전송 중...", "danger", 4000);
 
-  // 현재 세그먼트(감지 시점 포함)가 끝나면 직전 세그먼트와 함께 업로드
+  // (1) 즉시 기록 (영상 여부와 무관)
+  const reportPromise = reportIncident(metadata, isRecording);
+  if (!isRecording) return;
+
+  // (2) 현재 세그먼트(감지 시점 포함)가 끝나면 직전 세그먼트와 함께 영상 첨부
   // 세그먼트 종료까지 POST_ROLL_MS 보다 많이 남았으면 POST_ROLL_MS 후 조기 마감
-  // 판정 근거 패널 이미지는 녹화가 끝나기 전에 미리 그려 둔다 (서버가 영상 하단에 합성)
-  const panelPromise = window.DanceWatchPanel
-    ? window.DanceWatchPanel.render(metadata).catch(() => null)
-    : Promise.resolve(null);
-  pendingIncident = { metadata, prevBlob: lastSegmentBlob, panelPromise };
+  // 판정 근거 패널은 서버가 확정한 사건 ID로 미리 그려 둔다
+  const panelPromise = reportPromise.then(id =>
+    window.DanceWatchPanel
+      ? window.DanceWatchPanel.render({ ...metadata, incident_id: id || metadata.incident_id }).catch(() => null)
+      : null
+  );
+  pendingIncident = { prevBlob: lastSegmentBlob, reportPromise, panelPromise };
   const rec = segRecorder;
   const remaining = SEGMENT_MS - (Date.now() - segStartTime);
   if (remaining > POST_ROLL_MS) {
@@ -414,31 +475,6 @@ function buildEvidence(windowMetrics) {
     const v = Number(c.value(windowMetrics)) || 0;
     return { key: c.key, label: c.label, value: v, display: c.display(v), threshold: c.threshold, passed: c.pass(v) };
   });
-}
-
-async function uploadIncident(metadata, videoBlob, prevBlob, panelBlob) {
-  const ext = (videoBlob.type || "").includes("mp4") ? "mp4" : "webm";
-  const formData = new FormData();
-  formData.append("video", videoBlob, `${metadata.incident_id}.${ext}`);
-  if (prevBlob && prevBlob.size > 0) {
-    const prevExt = (prevBlob.type || "").includes("mp4") ? "mp4" : "webm";
-    formData.append("video_prev", prevBlob, `${metadata.incident_id}_prev.${prevExt}`);
-  }
-  if (panelBlob && panelBlob.size > 0) {
-    formData.append("panel", panelBlob, `${metadata.incident_id}_panel.png`);
-  }
-  formData.append("metadata", JSON.stringify(metadata));
-
-  try {
-    const res = await fetch("/api/incidents", {
-      method: "POST",
-      body: formData
-    });
-    const result = await res.json();
-    console.log("위반 사건 및 증거 영상 보고 완료:", result);
-  } catch (err) {
-    console.error("증거 업로드 실패:", err);
-  }
 }
 
 // 6. 메인 비전 분석 루프

@@ -10,7 +10,7 @@ import ipaddress
 from typing import List, Optional, Dict, Any, Set
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request, Header
+from fastapi import FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request, Header, BackgroundTasks, Body
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -120,34 +120,9 @@ def ensure_ssl_cert(ip: str, cert_path: str = CERT_FILE, key_path: str = KEY_FIL
     except Exception as e:
         print(f"SSL 인증서 생성 경고: {e}")
 
-def convert_to_mp4(src_path: str, dst_path: str) -> bool:
-    """
-    휴대폰 MediaRecorder 결과물(WebM/조각난 MP4)을 범용 H.264 MP4로 변환.
-    imageio-ffmpeg에 내장된 ffmpeg 바이너리를 사용하므로 별도 설치가 필요 없음.
-    """
-    try:
-        import subprocess
-        import imageio_ffmpeg
-        exe = imageio_ffmpeg.get_ffmpeg_exe()
-        cmd = [
-            exe, "-y", "-loglevel", "error",
-            "-i", src_path,
-            "-an",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-            "-pix_fmt", "yuv420p",
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-r", "30",
-            "-movflags", "+faststart",
-            dst_path,
-        ]
-        result = subprocess.run(cmd, capture_output=True, timeout=90)
-        if result.returncode != 0:
-            print("MP4 변환 실패:", result.stderr.decode(errors="ignore")[:500])
-            return False
-        return os.path.exists(dst_path) and os.path.getsize(dst_path) > 0
-    except Exception as e:
-        print(f"MP4 변환 예외: {e}")
-        return False
+EVIDENCE_MAX_SIDE = 640   # 증거 영상 긴 변 최대 픽셀 (무료 호스팅 CPU 부하 절감)
+EVIDENCE_FPS = 20
+
 
 def probe_video_size(exe: str, path: str) -> Optional[tuple]:
     """ffmpeg -i 출력에서 첫 비디오 스트림의 해상도 (w, h) 추출"""
@@ -160,81 +135,68 @@ def probe_video_size(exe: str, path: str) -> Optional[tuple]:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def concat_to_mp4(first_path: str, second_path: str, dst_path: str) -> bool:
+def _even(v: float) -> int:
+    return max(2, int(round(v / 2)) * 2)
+
+
+def render_evidence_mp4(current_path: str, prev_path: Optional[str], panel_path: Optional[str], dst_path: str) -> bool:
     """
-    직전 세그먼트 + 감지 세그먼트를 하나의 H.264 MP4로 이어 붙임.
-    두 영상의 해상도가 달라도(카메라 전환 등) 두 번째 영상 크기에 맞춰 정규화.
+    증거 영상을 H.264 MP4 한 파일로 만든다 (ffmpeg 1회 인코딩).
+      - prev_path  : 감지 직전 세그먼트 → 앞에 이어 붙임 (감지 이전 장면)
+      - panel_path : 판정 근거 패널 PNG → 영상 아래에 붙임 (브라우저가 그려서 서버 한글 폰트 불필요)
+    해상도는 긴 변 EVIDENCE_MAX_SIDE 로 줄여 무료 호스팅에서도 빠르게 처리한다.
     """
     try:
         import subprocess
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
-        size = probe_video_size(exe, second_path)
+        size = probe_video_size(exe, current_path)
         if not size:
-            print("MP4 이어붙이기 실패: 감지 세그먼트 해상도를 읽을 수 없음")
+            print("증거 영상 처리 실패: 해상도를 읽을 수 없음", current_path)
             return False
-        w, h = size[0] // 2 * 2, size[1] // 2 * 2
-        # 직전 세그먼트를 감지 세그먼트 해상도에 맞춰 비율 유지 축소 + 여백
-        fit = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-        filt = (
-            f"[0:v]{fit},setsar=1,fps=30,format=yuv420p[a];"
-            f"[1:v]scale={w}:{h},setsar=1,fps=30,format=yuv420p[b];"
-            "[a][b]concat=n=2:v=1:a=0[out]"
-        )
-        cmd = [
-            exe, "-y", "-loglevel", "error",
-            "-i", first_path, "-i", second_path,
-            "-filter_complex", filt, "-map", "[out]",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+        w, h = size
+        k = min(1.0, EVIDENCE_MAX_SIDE / max(w, h))
+        tw, th = _even(w * k), _even(h * k)
+        fit = (f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+               f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={EVIDENCE_FPS},format=yuv420p")
+
+        cmd = [exe, "-y", "-loglevel", "error"]
+        parts = []
+        idx = 0
+        if prev_path:
+            cmd += ["-i", prev_path]
+            parts.append(f"[{idx}:v]{fit}[v{idx}]")
+            idx += 1
+        cmd += ["-i", current_path]
+        parts.append(f"[{idx}:v]{fit}[v{idx}]")
+        cur_idx = idx
+        idx += 1
+
+        if prev_path:
+            parts.append(f"[v0][v{cur_idx}]concat=n=2:v=1:a=0[body]")
+        else:
+            parts.append(f"[v{cur_idx}]null[body]")
+
+        if panel_path:
+            cmd += ["-loop", "1", "-framerate", str(EVIDENCE_FPS), "-i", panel_path]
+            parts.append(f"[{idx}:v]scale={tw}:-2,format=yuv420p[panel]")
+            parts.append("[body][panel]vstack=inputs=2:shortest=1[out]")
+        else:
+            parts.append("[body]null[out]")
+
+        cmd += [
+            "-filter_complex", ";".join(parts), "-map", "[out]", "-an",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
             "-movflags", "+faststart",
             dst_path,
         ]
-        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        result = subprocess.run(cmd, capture_output=True, timeout=180)
         if result.returncode != 0:
-            print("MP4 이어붙이기 실패:", result.stderr.decode(errors="ignore")[:500])
+            print("증거 영상 처리 실패:", result.stderr.decode(errors="ignore")[:500])
             return False
         return os.path.exists(dst_path) and os.path.getsize(dst_path) > 0
     except Exception as e:
-        print(f"MP4 이어붙이기 예외: {e}")
-        return False
-
-
-def annotate_mp4(video_path: str, panel_path: str, dst_path: str) -> bool:
-    """
-    증거 영상 아래에 판정 근거 패널(PNG)을 붙여 하나의 MP4로 저장.
-    패널은 카메라 노드 브라우저가 그린 이미지라 서버에 한글 폰트가 없어도 된다.
-    """
-    try:
-        import subprocess
-        import imageio_ffmpeg
-        exe = imageio_ffmpeg.get_ffmpeg_exe()
-        # 영상 폭을 먼저 읽어 패널을 같은 폭으로 축소 (scale2ref 는 ffmpeg 버전마다 동작이 달라 사용하지 않음)
-        size = probe_video_size(exe, video_path)
-        if not size:
-            print("판정 근거 패널 합성 실패: 영상 해상도를 읽을 수 없음")
-            return False
-        width = size[0] // 2 * 2
-        filt = (
-            f"[0:v]crop={width}:trunc(ih/2)*2:0:0,format=yuv420p[vv];"
-            f"[1:v]scale={width}:-2,format=yuv420p[pp];"
-            "[vv][pp]vstack=inputs=2:shortest=1[out]"
-        )
-        cmd = [
-            exe, "-y", "-loglevel", "error",
-            "-i", video_path,
-            "-loop", "1", "-framerate", "30", "-i", panel_path,
-            "-filter_complex", filt, "-map", "[out]",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-            "-movflags", "+faststart",
-            dst_path,
-        ]
-        result = subprocess.run(cmd, capture_output=True, timeout=120)
-        if result.returncode != 0:
-            print("판정 근거 패널 합성 실패:", result.stderr.decode(errors="ignore")[:500])
-            return False
-        return os.path.exists(dst_path) and os.path.getsize(dst_path) > 0
-    except Exception as e:
-        print(f"판정 근거 패널 합성 예외: {e}")
+        print(f"증거 영상 처리 예외: {e}")
         return False
 
 
@@ -401,6 +363,17 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+@app.middleware("http")
+async def no_cache_app_code(request: Request, call_next):
+    """HTML/JS/CSS는 배포 직후 브라우저가 예전 버전을 쓰지 않도록 매번 재검증"""
+    response = await call_next(request)
+    path = request.url.path
+    if (path.endswith((".js", ".css", ".html")) or path in ("/", "/dashboard", "/admin", "/camera", "/cam")
+            or response.headers.get("content-type", "").startswith("text/html")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -562,127 +535,206 @@ async def websocket_surveillance(websocket: WebSocket):
             await surveillance_manager.remove_camera(cam_id)
 
 # --- 춤 위반 사건(Incident) 접수 및 증거 영상 업로드 API ---
-@app.post("/api/incidents", status_code=status.HTTP_201_CREATED)
-async def create_incident(
-    video: UploadFile = File(...),
-    metadata: str = Form(...),
-    video_prev: Optional[UploadFile] = File(None),
-    panel: Optional[UploadFile] = File(None)
-):
-    os.makedirs(INCIDENTS_DIR, exist_ok=True)
-    try:
-        data = json.loads(metadata)
-        if not isinstance(data, dict):
-            raise ValueError("metadata must be an object")
-    except (json.JSONDecodeError, ValueError):
-        raise HTTPException(status_code=400, detail="유효하지 않은 metadata JSON 형식입니다.")
+# 무료 호스팅의 약한 CPU에서 ffmpeg 가 동시에 여러 개 돌지 않도록 직렬화
+encode_semaphore = asyncio.Semaphore(1)
 
+
+def _read_incidents() -> List[Dict[str, Any]]:
+    if not os.path.exists(INCIDENTS_FILE_PATH):
+        return []
+    try:
+        with open(INCIDENTS_FILE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _write_incidents(records: List[Dict[str, Any]]):
+    with open(INCIDENTS_FILE_PATH, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False, indent=2)
+
+
+async def find_incident(incident_id: str) -> Optional[Dict[str, Any]]:
+    async with incident_lock:
+        for r in _read_incidents():
+            if r.get("incident_id") == incident_id:
+                return r
+    return None
+
+
+async def update_incident(incident_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    async with incident_lock:
+        records = _read_incidents()
+        for r in records:
+            if r.get("incident_id") == incident_id:
+                r.update(fields)
+                _write_incidents(records)
+                return r
+    return None
+
+
+def build_incident_record(data: Dict[str, Any], video_status: str) -> Dict[str, Any]:
     incident_id = sanitize_id(data.get("incident_id")) or f"INC-{uuid.uuid4().hex[:8].upper()}"
-    timestamp_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    timestamp_file = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    base_name = f"{incident_id}_{timestamp_file}"
-
-    def upload_ext(upload: UploadFile) -> str:
-        ext = os.path.splitext(upload.filename or "")[1].lower()
-        return ext if ext in (".webm", ".mp4", ".mov", ".mkv") else ".webm"
-
-    ext = upload_ext(video)
-    raw_disk_path = os.path.join(INCIDENTS_DIR, f"{base_name}_raw{ext}")
-    prev_disk_path = None
-    panel_disk_path = None
-
-    try:
-        save_upload(video, raw_disk_path)
-        if video_prev is not None and video_prev.filename:
-            prev_disk_path = os.path.join(INCIDENTS_DIR, f"{base_name}_prev{upload_ext(video_prev)}")
-            save_upload(video_prev, prev_disk_path)
-        if panel is not None and panel.filename:
-            panel_disk_path = os.path.join(INCIDENTS_DIR, f"{base_name}_panel.png")
-            save_upload(panel, panel_disk_path)
-    except Exception as e:
-        remove_quietly(raw_disk_path)
-        remove_quietly(prev_disk_path)
-        remove_quietly(panel_disk_path)
-        raise HTTPException(status_code=500, detail=f"영상 저장 실패: {str(e)}")
-
-    # 모든 브라우저/윈도우 기본 플레이어에서 재생되도록 H.264 MP4로 변환
-    # 직전 세그먼트가 있으면 이어 붙여 감지 이전 장면까지 증거에 포함
-    mp4_filename = f"{base_name}.mp4"
-    mp4_disk_path = os.path.join(INCIDENTS_DIR, mp4_filename)
-    converted = False
-    includes_pre_roll = False
-    if prev_disk_path:
-        converted = await asyncio.to_thread(concat_to_mp4, prev_disk_path, raw_disk_path, mp4_disk_path)
-        includes_pre_roll = converted
-    if not converted:
-        converted = await asyncio.to_thread(convert_to_mp4, raw_disk_path, mp4_disk_path)
-    remove_quietly(prev_disk_path)
-
-    # 판정 근거 패널을 영상 하단에 합성 (실패 시 패널 없는 MP4 유지)
-    evidence_overlay = False
-    if converted and panel_disk_path:
-        annotated_path = os.path.join(INCIDENTS_DIR, f"{base_name}_annotated.mp4")
-        if await asyncio.to_thread(annotate_mp4, mp4_disk_path, panel_disk_path, annotated_path):
-            os.replace(annotated_path, mp4_disk_path)
-            evidence_overlay = True
-        else:
-            remove_quietly(annotated_path)
-    remove_quietly(panel_disk_path)
-
-    if converted:
-        remove_quietly(raw_disk_path)
-        video_filename = mp4_filename
-    else:
-        # 변환 실패 시 원본 유지 (확장자만 정리)
-        video_filename = f"{base_name}{ext}"
-        os.replace(raw_disk_path, os.path.join(INCIDENTS_DIR, video_filename))
-
-    video_url = f"/static/incidents/{video_filename}"
-
-    incident_record = {
+    return {
         "incident_id": incident_id,
         "camera_id": sanitize_id(data.get("camera_id")) or "CAM-UNKNOWN",
         "camera_name": data.get("camera_name", "미지정 카메라"),
-        "timestamp": data.get("timestamp", timestamp_str),
-        "video_url": video_url,
-        "dance_score": float(data.get("dance_score", 0.0)),
-        "confidence": float(data.get("confidence", 0.0)),
+        "timestamp": data.get("timestamp", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        "video_url": None,
+        # pending: 녹화 중 / processing: 서버 변환 중 / ready: 재생 가능 / raw: 변환 실패(원본) / none: 영상 없음
+        "video_status": video_status,
+        "dance_score": float(data.get("dance_score", 0.0) or 0.0),
+        "confidence": float(data.get("confidence", 0.0) or 0.0),
         "checklist": data.get("checklist", {}),
         "metrics": data.get("metrics", {}),
         "evidence": data.get("evidence", []),
         "passed_count": data.get("passed_count"),
         # 근거는 카메라 노드가 측정한 값만 기록 (서버가 임의로 채우지 않음)
         "reasons": data.get("reasons", []),
-        "includes_pre_roll": includes_pre_roll,
-        "evidence_overlay": evidence_overlay,
-        "user_agent": data.get("user_agent", "Mobile Browser")
+        "includes_pre_roll": False,
+        "evidence_overlay": False,
+        "user_agent": data.get("user_agent", "Mobile Browser"),
     }
 
+
+async def insert_incident(record: Dict[str, Any]) -> Dict[str, Any]:
     async with incident_lock:
-        records = []
-        if os.path.exists(INCIDENTS_FILE_PATH):
-            try:
-                with open(INCIDENTS_FILE_PATH, "r", encoding="utf-8") as f:
-                    records = json.load(f)
-                    if not isinstance(records, list):
-                        records = []
-            except Exception:
-                records = []
+        records = _read_incidents()
+        # 같은 ID가 이미 있으면 덮어쓰지 않고 접미사 부여
+        ids = {r.get("incident_id") for r in records}
+        base, n = record["incident_id"], 2
+        while record["incident_id"] in ids:
+            record["incident_id"] = f"{base}-{n}"
+            n += 1
+        records.append(record)
+        _write_incidents(records)
+    await surveillance_manager.broadcast_to_dashboards({"type": "incident_alert", "incident": record})
+    return record
 
-        records.append(incident_record)
-        with open(INCIDENTS_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(records, f, ensure_ascii=False, indent=2)
 
-    await surveillance_manager.broadcast_to_dashboards({
-        "type": "incident_alert",
-        "incident": incident_record
-    })
+def parse_metadata(metadata: str) -> Dict[str, Any]:
+    try:
+        data = json.loads(metadata)
+        if not isinstance(data, dict):
+            raise ValueError("metadata must be an object")
+        return data
+    except (json.JSONDecodeError, ValueError):
+        raise HTTPException(status_code=400, detail="유효하지 않은 metadata JSON 형식입니다.")
 
+
+def _upload_ext(upload: UploadFile) -> str:
+    ext = os.path.splitext(upload.filename or "")[1].lower()
+    return ext if ext in (".webm", ".mp4", ".mov", ".mkv") else ".webm"
+
+
+def store_uploads(incident_id: str, video: UploadFile, video_prev: Optional[UploadFile],
+                  panel: Optional[UploadFile]) -> Dict[str, Optional[str]]:
+    """업로드 파일을 디스크에 저장하고 경로 반환 (실패 시 정리 후 HTTP 500)"""
+    os.makedirs(INCIDENTS_DIR, exist_ok=True)
+    base = f"{incident_id}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    paths = {"base": base, "raw": os.path.join(INCIDENTS_DIR, f"{base}_raw{_upload_ext(video)}"),
+             "prev": None, "panel": None}
+    try:
+        save_upload(video, paths["raw"])
+        if video_prev is not None and video_prev.filename:
+            paths["prev"] = os.path.join(INCIDENTS_DIR, f"{base}_prev{_upload_ext(video_prev)}")
+            save_upload(video_prev, paths["prev"])
+        if panel is not None and panel.filename:
+            paths["panel"] = os.path.join(INCIDENTS_DIR, f"{base}_panel.png")
+            save_upload(panel, paths["panel"])
+    except Exception as e:
+        for key in ("raw", "prev", "panel"):
+            remove_quietly(paths[key])
+        raise HTTPException(status_code=500, detail=f"영상 저장 실패: {str(e)}")
+    return paths
+
+
+async def process_incident_video(incident_id: str, paths: Dict[str, Optional[str]]):
+    """백그라운드: 증거 영상 변환 → 사건 기록 갱신 → 대시보드에 incident_update 전송"""
+    base = paths["base"]
+    mp4_name = f"{base}.mp4"
+    mp4_path = os.path.join(INCIDENTS_DIR, mp4_name)
+    raw, prev, panel = paths["raw"], paths["prev"], paths["panel"]
+
+    async with encode_semaphore:
+        ok = await asyncio.to_thread(render_evidence_mp4, raw, prev, panel, mp4_path)
+        used_prev, used_panel = bool(prev) and ok, bool(panel) and ok
+        if not ok and (prev or panel):
+            # 이어붙이기/패널 합성이 실패하면 감지 세그먼트만이라도 변환
+            ok = await asyncio.to_thread(render_evidence_mp4, raw, None, None, mp4_path)
+
+    remove_quietly(prev)
+    remove_quietly(panel)
+    if ok:
+        remove_quietly(raw)
+        fields = {"video_url": f"/static/incidents/{mp4_name}", "video_status": "ready",
+                  "includes_pre_roll": used_prev, "evidence_overlay": used_panel}
+    else:
+        ext = os.path.splitext(raw)[1]
+        raw_name = f"{base}{ext}"
+        try:
+            os.replace(raw, os.path.join(INCIDENTS_DIR, raw_name))
+            fields = {"video_url": f"/static/incidents/{raw_name}", "video_status": "raw"}
+        except Exception:
+            fields = {"video_url": None, "video_status": "none"}
+
+    record = await update_incident(incident_id, fields)
+    if record:
+        await surveillance_manager.broadcast_to_dashboards({"type": "incident_update", "incident": record})
+
+
+# --- 1단계: 춤 감지 즉시 사건 기록 (영상 없이 메타데이터만) ---
+@app.post("/api/incidents/report", status_code=status.HTTP_201_CREATED)
+async def report_incident(data: Dict[str, Any] = Body(...)):
+    """
+    카메라가 춤을 감지하는 즉시 호출. 영상 녹화/변환을 기다리지 않고 관제 센터에 바로 기록·경보한다.
+    data.video_expected 가 false 이면 영상 없는 사건으로 기록.
+    """
+    video_status = "pending" if data.get("video_expected", True) else "none"
+    record = await insert_incident(build_incident_record(data, video_status))
+    return {"success": True, "incident_id": record["incident_id"]}
+
+
+# --- 2단계: 녹화가 끝나면 증거 영상 첨부 (변환은 백그라운드) ---
+@app.post("/api/incidents/{incident_id}/video", status_code=status.HTTP_202_ACCEPTED)
+async def attach_incident_video(
+    incident_id: str,
+    background_tasks: BackgroundTasks,
+    video: UploadFile = File(...),
+    video_prev: Optional[UploadFile] = File(None),
+    panel: Optional[UploadFile] = File(None),
+):
+    incident_id = sanitize_id(incident_id)
+    if not incident_id or not await find_incident(incident_id):
+        raise HTTPException(status_code=404, detail="해당 사건 기록이 없습니다.")
+    paths = store_uploads(incident_id, video, video_prev, panel)
+    record = await update_incident(incident_id, {"video_status": "processing"})
+    if record:
+        await surveillance_manager.broadcast_to_dashboards({"type": "incident_update", "incident": record})
+    background_tasks.add_task(process_incident_video, incident_id, paths)
+    return {"success": True, "incident_id": incident_id, "video_status": "processing"}
+
+
+# --- 기록 + 영상 한 번에 (대시보드 시연 버튼 등) ---
+@app.post("/api/incidents", status_code=status.HTTP_201_CREATED)
+async def create_incident(
+    background_tasks: BackgroundTasks,
+    video: UploadFile = File(...),
+    metadata: str = Form(...),
+    video_prev: Optional[UploadFile] = File(None),
+    panel: Optional[UploadFile] = File(None)
+):
+    data = parse_metadata(metadata)
+    record = await insert_incident(build_incident_record(data, "processing"))
+    incident_id = record["incident_id"]
+    paths = store_uploads(incident_id, video, video_prev, panel)
+    background_tasks.add_task(process_incident_video, incident_id, paths)
     return {
         "success": True,
-        "message": "위반 사건 및 증거 영상이 성공적으로 기록되었습니다.",
+        "message": "위반 사건이 기록되었습니다. 증거 영상은 처리 후 자동으로 연결됩니다.",
         "incident_id": incident_id,
-        "video_url": video_url
+        "video_status": "processing"
     }
 
 @app.get("/api/incidents")

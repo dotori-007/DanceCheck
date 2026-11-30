@@ -333,11 +333,7 @@ body {
   white-space: nowrap;
 }
 
-.cam-fps-text {
-  flex-shrink: 0;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
+
 .cam-meter-fill.danger { background: var(--danger); }
 
 /* 빈 상태 (No cameras) */
