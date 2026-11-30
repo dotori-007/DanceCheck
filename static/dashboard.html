@@ -128,42 +128,21 @@
               <span id="modalScoreVal" class="val highlight">0 / 100</span>
             </div>
             <div class="metric-cell">
-              <span class="lbl">판정 신뢰도</span>
-              <span id="modalConfVal" class="val">0%</span>
+              <span class="lbl">충족 근거</span>
+              <span id="modalConfVal" class="val">- / 5</span>
             </div>
             <div class="metric-cell">
               <span class="lbl">추정 리듬 주기 (BPM)</span>
               <span id="modalBpmVal" class="val">- BPM</span>
             </div>
             <div class="metric-cell">
-              <span class="lbl">분석 지속 시간</span>
-              <span id="modalDurationVal" class="val">5.0초</span>
+              <span class="lbl">연속 동작 시간</span>
+              <span id="modalDurationVal" class="val">-</span>
             </div>
           </div>
 
-          <!-- 체크리스트 만족 여부 -->
-          <div class="checklist-group">
-            <div class="checklist-item">
-              <span>1. 신체 전신/골반 코어 인식</span>
-              <span id="chkBody" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
-            </div>
-            <div class="checklist-item">
-              <span>2. 12개 주요 관절 가속도 임계치(50점) 돌파</span>
-              <span id="chkMove" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
-            </div>
-            <div class="checklist-item">
-              <span>3. 수직 바운스 리듬 주기성 (65% 이상)</span>
-              <span id="chkRhythm" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
-            </div>
-            <div class="checklist-item">
-              <span>4. 사지 가동 범위 (ROM 상체폭 1.4배 초과)</span>
-              <span id="chkDynamic" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
-            </div>
-            <div class="checklist-item">
-              <span>5. 3.0초 롤링 윈도우 연속 춤 상태 유지</span>
-              <span id="chkSustained" style="color: var(--emerald); font-weight: 700;">✓ 확인</span>
-            </div>
-          </div>
+          <!-- 판정 근거 5종: 실측값 / 기준값 / 충족 여부 -->
+          <div id="evidenceChecklist" class="checklist-group"></div>
 
           <!-- 객관적 적발 근거 목록 -->
           <div class="reasons-list">

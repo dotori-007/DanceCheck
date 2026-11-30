@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import asyncio
 import uuid
@@ -9,7 +10,7 @@ import ipaddress
 from typing import List, Optional, Dict, Any, Set
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request
+from fastapi import FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request, Header
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +23,28 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 INCIDENTS_DIR = os.path.join(STATIC_DIR, "incidents")
 CERT_FILE = os.path.join(BASE_DIR, "cert.pem")
 KEY_FILE = os.path.join(BASE_DIR, "key.pem")
+
+# 설정 시 증거 전체 삭제(DELETE /api/incidents)에 X-Admin-Token 헤더가 필요
+ADMIN_TOKEN = os.environ.get("DANCEWATCH_ADMIN_TOKEN", "").strip()
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def sanitize_id(value: Any, max_len: int = 64) -> str:
+    """파일 이름에 쓰이는 ID에서 영문/숫자/_/- 외 문자를 제거 (경로 조작 방지)"""
+    return _SAFE_ID_RE.sub("", str(value or ""))[:max_len]
+
+
+def resolve_static_path(relative: str) -> Optional[str]:
+    """static 폴더 내부 파일만 허용. 폴더 밖을 가리키면 None"""
+    root = os.path.realpath(STATIC_DIR)
+    target = os.path.realpath(os.path.join(root, relative))
+    try:
+        if os.path.commonpath([root, target]) != root:
+            return None
+    except ValueError:  # 다른 드라이브 등
+        return None
+    return target if os.path.isfile(target) else None
 
 # 동시 파일 접근 제어를 위한 비동기 락
 file_lock = asyncio.Lock()
@@ -91,6 +114,81 @@ def ensure_ssl_cert(ip: str, cert_path: str = CERT_FILE, key_path: str = KEY_FIL
             f.write(cert.public_bytes(serialization.Encoding.PEM))
     except Exception as e:
         print(f"SSL 인증서 생성 경고: {e}")
+
+def convert_to_mp4(src_path: str, dst_path: str) -> bool:
+    """
+    휴대폰 MediaRecorder 결과물(WebM/조각난 MP4)을 범용 H.264 MP4로 변환.
+    imageio-ffmpeg에 내장된 ffmpeg 바이너리를 사용하므로 별도 설치가 필요 없음.
+    """
+    try:
+        import subprocess
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [
+            exe, "-y", "-loglevel", "error",
+            "-i", src_path,
+            "-an",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-pix_fmt", "yuv420p",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-r", "30",
+            "-movflags", "+faststart",
+            dst_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, timeout=90)
+        if result.returncode != 0:
+            print("MP4 변환 실패:", result.stderr.decode(errors="ignore")[:500])
+            return False
+        return os.path.exists(dst_path) and os.path.getsize(dst_path) > 0
+    except Exception as e:
+        print(f"MP4 변환 예외: {e}")
+        return False
+
+def concat_to_mp4(first_path: str, second_path: str, dst_path: str) -> bool:
+    """
+    직전 세그먼트 + 감지 세그먼트를 하나의 H.264 MP4로 이어 붙임.
+    두 영상의 해상도가 달라도(카메라 전환 등) 두 번째 영상 크기에 맞춰 정규화.
+    """
+    try:
+        import subprocess
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        filt = (
+            "[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,fps=30,format=yuv420p[b];"
+            "[0:v][b]scale2ref=w=iw:h=ih[a0][bref];"
+            "[a0]setsar=1,fps=30,format=yuv420p[a];"
+            "[a][bref]concat=n=2:v=1:a=0[out]"
+        )
+        cmd = [
+            exe, "-y", "-loglevel", "error",
+            "-i", first_path, "-i", second_path,
+            "-filter_complex", filt, "-map", "[out]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-movflags", "+faststart",
+            dst_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        if result.returncode != 0:
+            print("MP4 이어붙이기 실패:", result.stderr.decode(errors="ignore")[:500])
+            return False
+        return os.path.exists(dst_path) and os.path.getsize(dst_path) > 0
+    except Exception as e:
+        print(f"MP4 이어붙이기 예외: {e}")
+        return False
+
+
+def save_upload(upload: UploadFile, path: str):
+    with open(path, "wb") as buffer:
+        shutil.copyfileobj(upload.file, buffer)
+
+
+def remove_quietly(path: Optional[str]):
+    if path and os.path.exists(path):
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
+
 
 def init_storage():
     """저장소 파일 및 증거 영상 디렉토리 초기화"""
@@ -353,34 +451,66 @@ async def websocket_surveillance(websocket: WebSocket):
 @app.post("/api/incidents", status_code=status.HTTP_201_CREATED)
 async def create_incident(
     video: UploadFile = File(...),
-    metadata: str = Form(...)
+    metadata: str = Form(...),
+    video_prev: Optional[UploadFile] = File(None)
 ):
     os.makedirs(INCIDENTS_DIR, exist_ok=True)
     try:
         data = json.loads(metadata)
-    except json.JSONDecodeError:
+        if not isinstance(data, dict):
+            raise ValueError("metadata must be an object")
+    except (json.JSONDecodeError, ValueError):
         raise HTTPException(status_code=400, detail="유효하지 않은 metadata JSON 형식입니다.")
 
-    incident_id = data.get("incident_id") or f"INC-{uuid.uuid4().hex[:8].upper()}"
+    incident_id = sanitize_id(data.get("incident_id")) or f"INC-{uuid.uuid4().hex[:8].upper()}"
     timestamp_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     timestamp_file = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    
-    filename_orig = video.filename or "evidence.webm"
-    ext = os.path.splitext(filename_orig)[1] or ".webm"
-    video_filename = f"{incident_id}_{timestamp_file}{ext}"
-    video_disk_path = os.path.join(INCIDENTS_DIR, video_filename)
+    base_name = f"{incident_id}_{timestamp_file}"
+
+    def upload_ext(upload: UploadFile) -> str:
+        ext = os.path.splitext(upload.filename or "")[1].lower()
+        return ext if ext in (".webm", ".mp4", ".mov", ".mkv") else ".webm"
+
+    ext = upload_ext(video)
+    raw_disk_path = os.path.join(INCIDENTS_DIR, f"{base_name}_raw{ext}")
+    prev_disk_path = None
 
     try:
-        with open(video_disk_path, "wb") as buffer:
-            shutil.copyfileobj(video.file, buffer)
+        save_upload(video, raw_disk_path)
+        if video_prev is not None and video_prev.filename:
+            prev_disk_path = os.path.join(INCIDENTS_DIR, f"{base_name}_prev{upload_ext(video_prev)}")
+            save_upload(video_prev, prev_disk_path)
     except Exception as e:
+        remove_quietly(raw_disk_path)
+        remove_quietly(prev_disk_path)
         raise HTTPException(status_code=500, detail=f"영상 저장 실패: {str(e)}")
+
+    # 모든 브라우저/윈도우 기본 플레이어에서 재생되도록 H.264 MP4로 변환
+    # 직전 세그먼트가 있으면 이어 붙여 감지 이전 장면까지 증거에 포함
+    mp4_filename = f"{base_name}.mp4"
+    mp4_disk_path = os.path.join(INCIDENTS_DIR, mp4_filename)
+    converted = False
+    includes_pre_roll = False
+    if prev_disk_path:
+        converted = await asyncio.to_thread(concat_to_mp4, prev_disk_path, raw_disk_path, mp4_disk_path)
+        includes_pre_roll = converted
+    if not converted:
+        converted = await asyncio.to_thread(convert_to_mp4, raw_disk_path, mp4_disk_path)
+    remove_quietly(prev_disk_path)
+
+    if converted:
+        remove_quietly(raw_disk_path)
+        video_filename = mp4_filename
+    else:
+        # 변환 실패 시 원본 유지 (확장자만 정리)
+        video_filename = f"{base_name}{ext}"
+        os.replace(raw_disk_path, os.path.join(INCIDENTS_DIR, video_filename))
 
     video_url = f"/static/incidents/{video_filename}"
 
     incident_record = {
         "incident_id": incident_id,
-        "camera_id": data.get("camera_id", "CAM-UNKNOWN"),
+        "camera_id": sanitize_id(data.get("camera_id")) or "CAM-UNKNOWN",
         "camera_name": data.get("camera_name", "미지정 카메라"),
         "timestamp": data.get("timestamp", timestamp_str),
         "video_url": video_url,
@@ -388,12 +518,11 @@ async def create_incident(
         "confidence": float(data.get("confidence", 0.0)),
         "checklist": data.get("checklist", {}),
         "metrics": data.get("metrics", {}),
-        "reasons": data.get("reasons", [
-            "신체 12개 주요 관절 가속도 임계치(50점) 초과",
-            "골반 수직 변위 파형 리듬 주기성(BPM) 65% 이상 일치",
-            "상체 폭 대비 1.4배 이상의 사지 가동 범위 충족",
-            "3.0초 이상 지속적인 댄스 동작 유지"
-        ]),
+        "evidence": data.get("evidence", []),
+        "passed_count": data.get("passed_count"),
+        # 근거는 카메라 노드가 측정한 값만 기록 (서버가 임의로 채우지 않음)
+        "reasons": data.get("reasons", []),
+        "includes_pre_roll": includes_pre_roll,
         "user_agent": data.get("user_agent", "Mobile Browser")
     }
 
@@ -439,12 +568,16 @@ async def get_incidents(limit: int = 50):
             raise HTTPException(status_code=500, detail=f"사건 기록 조회 실패: {str(e)}")
 
 @app.delete("/api/incidents")
-async def clear_incidents():
+async def clear_incidents(x_admin_token: Optional[str] = Header(None)):
+    if ADMIN_TOKEN and x_admin_token != ADMIN_TOKEN:
+        raise HTTPException(status_code=403, detail="관리자 토큰이 필요합니다.")
     async with incident_lock:
         with open(INCIDENTS_FILE_PATH, "w", encoding="utf-8") as f:
             json.dump([], f, ensure_ascii=False, indent=2)
         if os.path.exists(INCIDENTS_DIR):
             for file in os.listdir(INCIDENTS_DIR):
+                if file == ".gitkeep":
+                    continue
                 file_path = os.path.join(INCIDENTS_DIR, file)
                 try:
                     if os.path.isfile(file_path):
@@ -481,8 +614,9 @@ async def serve_camera():
 
 @app.get("/{file_name:path}")
 async def serve_fallback(file_name: str):
-    target = os.path.join(STATIC_DIR, file_name)
-    if os.path.isfile(target):
+    # static 폴더 밖(../key.pem, ../main.py 등) 접근 차단
+    target = resolve_static_path(file_name)
+    if target:
         return FileResponse(target)
     return FileResponse(os.path.join(STATIC_DIR, "dashboard.html"))
 

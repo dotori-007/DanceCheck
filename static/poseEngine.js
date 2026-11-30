@@ -55,6 +55,11 @@ class PersonTrack {
     this.isDancing = false;
     this.danceScore = 0;
     this.bpm = null;
+
+    // 증거 리포트용 실측 지표
+    this.periodicity = 0;     // 리듬 규칙성 (0~1, 피크 간격 변동계수 기반)
+    this.armSpan = 0;         // 양 손목 간 거리 / 몸통 길이
+    this.limbIndependence = 0; // 골반 이동 대비 사지 상대 변위 비율 (0~1, 지수평활)
   }
 
   update(landmarks, timestamp, head, aspectRatio = 1.0) {
@@ -157,6 +162,14 @@ class PersonTrack {
       relativeLimbMotion = dRelLw + dRelRw + dRelHead;
       wristVelocity = (dRelLw + dRelRw) / 2;
 
+      // 사지 독립 가동율: 몸 전체가 같이 움직이는 강체 이동(카메라 흔들림)이면 0에 가까움
+      const relSum = relLw + relRw + relHead;
+      const rigidSum = rawHipDist * 3;
+      if (relSum + rigidSum > 0.03) {
+        const frameIndependence = relSum / (relSum + rigidSum);
+        this.limbIndependence = this.limbIndependence * 0.9 + frameIndependence * 0.1;
+      }
+
       // 만약 관절 굴절이 전혀 없는 강체 이동(사진 흔들림 / 카메라 자체 떨림)인 경우 에너지를 85% 감쇄
       const articulationFactor = relativeLimbMotion < 0.018 ? 0.15 : 1.0;
 
@@ -207,6 +220,7 @@ class PersonTrack {
     if (lw && rw) {
       armSpan = Math.hypot((lw.x - rw.x) * aspectRatio / scale, (lw.y - rw.y) / scale);
     }
+    this.armSpan = armSpan;
     const handsHigh = (lw && ls && lw.y < ls.y) || (rw && rs && rw.y < rs.y);
     const hasLimbMotion = wristVelocity >= 0.035 || (this.instantEnergy >= 0.80 && relativeLimbMotion >= 0.03);
 
@@ -220,6 +234,7 @@ class PersonTrack {
     const rhythm = this.evaluateRhythm();
     this.isRhythmic = rhythm.isRhythmic;
     this.bpm = rhythm.bpm;
+    this.periodicity = rhythm.regularity;
 
     // 춤 상태 유지 래치: 실제 댄스 동작일 때만 활성화
     const isDanceMotion = this.isMoving && (
@@ -264,7 +279,7 @@ class PersonTrack {
   evaluateRhythm() {
     // 움직임이 없거나 에너지가 미흡한 정지 상태에서는 리듬 분석 즉시 차단 (가짜 비트 방지)
     if (!this.isMoving || this.smoothEnergy < 0.40 || this.history.length < 24) {
-      return { isRhythmic: false, bpm: null };
+      return { isRhythmic: false, bpm: null, regularity: 0 };
     }
 
     const scale = this.torsoHeight || 0.2;
@@ -276,7 +291,7 @@ class PersonTrack {
     const maxVal = Math.max(...centered);
     const minVal = Math.min(...centered);
     if ((maxVal - minVal) < 0.07) {
-      return { isRhythmic: false, bpm: null };
+      return { isRhythmic: false, bpm: null, regularity: 0 };
     }
 
     const peaks = [];
@@ -291,7 +306,7 @@ class PersonTrack {
     }
 
     if (peaks.length < 3) {
-      return { isRhythmic: false, bpm: null };
+      return { isRhythmic: false, bpm: null, regularity: 0 };
     }
 
     const intervals = [];
@@ -313,7 +328,7 @@ class PersonTrack {
     }
 
     const isRhythmic = isIntervalValid && regularity >= 0.50 && peaks.length >= 3;
-    return { isRhythmic, bpm: isRhythmic ? bpm : null };
+    return { isRhythmic, bpm: isRhythmic ? bpm : null, regularity: isIntervalValid ? regularity : 0 };
   }
 }
 
@@ -581,8 +596,20 @@ export class PoseEngine {
       sustained: this.checklist.is_sustained,
       score: this.metrics.dance_score,
       energy: this.metrics.energy_level,
+      periodicity: this.metrics.periodicity_score || 0,
+      armSpan: this.metrics.arm_span_ratio || 0,
+      independence: this.metrics.limb_independence || 0,
       isDancing: instantEval.isDancing
     });
+
+    // 연속 움직임 지속 시간 (0.7초 미만의 짧은 끊김은 허용)
+    if (this.checklist.is_moving) {
+      if (this.motionStreakStart == null) this.motionStreakStart = timestamp;
+      this.lastMovingTs = timestamp;
+    } else if (this.lastMovingTs == null || timestamp - this.lastMovingTs > 700) {
+      this.motionStreakStart = null;
+    }
+    const streakSec = this.motionStreakStart == null ? 0 : (timestamp - this.motionStreakStart) / 1000;
 
     // 3초(3000ms) 이전 과거 데이터 제거
     const cutoff = timestamp - this.windowDurationMs;
@@ -598,7 +625,8 @@ export class PoseEngine {
         avg_score: 0,
         avg_energy: 0,
         active_count: 0,
-        rates: { body: 0, moving: 0, rhythm: 0, dynamic: 0, sustained: 0 }
+        rates: { body: 0, moving: 0, rhythm: 0, dynamic: 0, sustained: 0 },
+        evidence: { periodicity: 0, arm_span_ratio: 0, limb_independence: 0, motion_streak_sec: 0 }
       };
       return;
     }
@@ -660,13 +688,29 @@ export class PoseEngine {
       verdictText = "🚶 단순 행동/움직임 중";
     }
 
+    // 증거 리포트용 실측 지표 (움직임이 있는 프레임 기준)
+    const movingFrames = this.rollingWindow.filter(w => w.body && w.moving);
+    const mean = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+    const percentile = (arr, q) => {
+      if (!arr.length) return 0;
+      const sorted = [...arr].sort((a, b) => a - b);
+      return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+    };
+    const evidence = {
+      periodicity: parseFloat(mean(movingFrames.map(w => w.periodicity)).toFixed(2)),
+      arm_span_ratio: parseFloat(percentile(movingFrames.map(w => w.armSpan), 0.9).toFixed(2)),
+      limb_independence: parseFloat(mean(movingFrames.map(w => w.independence)).toFixed(2)),
+      motion_streak_sec: parseFloat(streakSec.toFixed(1))
+    };
+
     this.windowMetrics = {
       is_dancing: isDancingWindow,
       verdict_text: verdictText,
       avg_score: avgScore,
       avg_energy: avgEnergy,
       active_count: activeCount,
-      rates
+      rates,
+      evidence
     };
   }
 
@@ -762,7 +806,9 @@ export class PoseEngine {
 
     this.metrics.energy_level = parseFloat(primary.smoothEnergy.toFixed(2));
     this.metrics.bpm_estimate = primary.bpm || (dancingTracks.find(t => t.bpm)?.bpm) || null;
-    this.metrics.periodicity_score = this.checklist.is_rhythmic ? 0.85 : 0.2;
+    this.metrics.periodicity_score = parseFloat(primary.periodicity.toFixed(2));
+    this.metrics.arm_span_ratio = parseFloat(primary.armSpan.toFixed(2));
+    this.metrics.limb_independence = parseFloat(primary.limbIndependence.toFixed(2));
     this.metrics.dance_score = combinedScore;
 
     const isDancing = dancingCount > 0 || (combinedScore >= 50 && this.checklist.is_moving);
@@ -935,6 +981,8 @@ export class PoseEngine {
     this.metrics.energy_level = 0;
     this.metrics.bpm_estimate = null;
     this.metrics.periodicity_score = 0;
+    this.metrics.arm_span_ratio = 0;
+    this.metrics.limb_independence = 0;
     this.metrics.dancing_person_count = 0;
   }
 
@@ -944,13 +992,16 @@ export class PoseEngine {
     this.nextTrackId = 1;
     this.lastTimestamp = -1;
     this.resetEvaluationState();
+    this.motionStreakStart = null;
+    this.lastMovingTs = null;
     this.windowMetrics = {
       is_dancing: false,
       verdict_text: "인물 감지 대기 중",
       avg_score: 0,
       avg_energy: 0,
       active_count: 0,
-      rates: { body: 0, moving: 0, rhythm: 0, dynamic: 0, sustained: 0 }
+      rates: { body: 0, moving: 0, rhythm: 0, dynamic: 0, sustained: 0 },
+      evidence: { periodicity: 0, arm_span_ratio: 0, limb_independence: 0, motion_streak_sec: 0 }
     };
   }
 }

@@ -29,11 +29,18 @@ const modalScoreVal = document.getElementById("modalScoreVal");
 const modalConfVal = document.getElementById("modalConfVal");
 const modalBpmVal = document.getElementById("modalBpmVal");
 const modalDurationVal = document.getElementById("modalDurationVal");
-const chkBody = document.getElementById("chkBody");
-const chkMove = document.getElementById("chkMove");
-const chkRhythm = document.getElementById("chkRhythm");
-const chkDynamic = document.getElementById("chkDynamic");
-const chkSustained = document.getElementById("chkSustained");
+const evidenceChecklist = document.getElementById("evidenceChecklist");
+
+// 카메라 노드가 보낸 문자열은 신뢰할 수 없으므로 HTML 삽입 전 반드시 이스케이프
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[ch]));
+}
+
+function safeImageSrc(src) {
+  return typeof src === "string" && src.startsWith("data:image/") ? src : "";
+}
 const modalReasonsList = document.getElementById("modalReasonsList");
 const btnDownloadEvidence = document.getElementById("btnDownloadEvidence");
 const btnDownloadJson = document.getElementById("btnDownloadJson");
@@ -157,12 +164,12 @@ function updateCameraNode(cam) {
       <div class="cam-card-header">
         <div class="cam-card-title">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></svg>
-          <span class="cam-name-text">${cam.cam_id} (${cam.name || "지정 위치"})</span>
+          <span class="cam-name-text">${escapeHtml(cam.cam_id)} (${escapeHtml(cam.name || "지정 위치")})</span>
         </div>
         <span class="cam-status-pill">LIVE</span>
       </div>
       <div class="cam-video-frame">
-        <img class="cam-thumb-img" src="${cam.thumbnail || ''}" alt="CCTV Feed" style="${cam.thumbnail ? 'display:block;' : 'display:none;'}">
+        <img class="cam-thumb-img" src="${escapeHtml(safeImageSrc(cam.thumbnail))}" alt="CCTV Feed" style="${cam.thumbnail ? 'display:block;' : 'display:none;'}">
         <div class="cam-placeholder-text" style="${cam.thumbnail ? 'display:none;' : 'display:flex;'} color: var(--text-muted); font-size: 12px; align-items: center; justify-content: center; height: 100%;">
           🎥 카메라 영상 수신 대기 중...
         </div>
@@ -192,7 +199,7 @@ function updateCameraNode(cam) {
 
   const img = card.querySelector(".cam-thumb-img");
   const placeholder = card.querySelector(".cam-placeholder-text");
-  if (cam.thumbnail) {
+  if (safeImageSrc(cam.thumbnail)) {
     img.src = cam.thumbnail;
     img.style.display = "block";
     if (placeholder) placeholder.style.display = "none";
@@ -298,11 +305,11 @@ function renderIncidentsList() {
     card.className = "incident-card";
     card.innerHTML = `
       <div class="incident-card-top">
-        <span class="incident-loc">${item.camera_id} (${item.camera_name || "위치"})</span>
-        <span class="incident-score-badge">${Math.round(item.dance_score)}점</span>
+        <span class="incident-loc">${escapeHtml(item.camera_id)} (${escapeHtml(item.camera_name || "위치")})</span>
+        <span class="incident-score-badge">${Math.round(Number(item.dance_score) || 0)}점</span>
       </div>
-      <div class="incident-time">🕒 ${item.timestamp}</div>
-      <div class="incident-reason-preview">${item.reasons?.[0] || "임계치 초과 춤 동작 감지"}</div>
+      <div class="incident-time">🕒 ${escapeHtml(item.timestamp)}</div>
+      <div class="incident-reason-preview">${escapeHtml(incidentSummary(item))}</div>
     `;
 
     card.addEventListener("click", () => openEvidenceModal(item));
@@ -317,47 +324,53 @@ function openEvidenceModal(item) {
   modalTimestamp.textContent = item.timestamp;
   modalCamName.textContent = `${item.camera_id} (${item.camera_name})`;
   modalScoreVal.textContent = `${Math.round(item.dance_score)} / 100`;
-  modalConfVal.textContent = `${Math.round(item.confidence || item.dance_score)}%`;
-  modalBpmVal.textContent = item.metrics?.bpm_estimate ? `${item.metrics.bpm_estimate} BPM` : "비트 동기화 바운스";
-  modalDurationVal.textContent = `${item.metrics?.analysis_duration_sec || 5.0}초`;
+  const evidence = Array.isArray(item.evidence) ? item.evidence : [];
+  modalConfVal.textContent = evidence.length
+    ? `${evidence.filter(e => e.passed).length} / ${evidence.length}`
+    : "-";
+  modalBpmVal.textContent = item.metrics?.bpm_estimate ? `${item.metrics.bpm_estimate} BPM` : "측정 불가";
+  modalDurationVal.textContent = item.metrics?.motion_streak_sec != null
+    ? `${Number(item.metrics.motion_streak_sec).toFixed(1)}초`
+    : "-";
 
   // 비디오 로드
   if (item.video_url) {
     evidenceVideo.src = item.video_url;
     btnDownloadEvidence.href = item.video_url;
-    btnDownloadEvidence.download = `${item.incident_id}.webm`;
+    btnDownloadEvidence.download = `${item.incident_id}.${videoExt(item.video_url)}`;
     evidenceVideo.play().catch(() => {});
   } else {
     evidenceVideo.src = "";
   }
 
-  // 체크리스트 상태
-  const chk = item.checklist || {};
-  chkBody.textContent = chk.is_body_detected ? "✓ 확인" : "✕ 미흡";
-  chkBody.style.color = chk.is_body_detected ? "var(--emerald)" : "var(--danger)";
+  // 판정 근거 5종: 측정값 / 기준 / 충족 여부
+  evidenceChecklist.innerHTML = "";
+  if (evidence.length) {
+    evidence.forEach((e, i) => {
+      const row = document.createElement("div");
+      row.className = "checklist-item";
+      const label = document.createElement("span");
+      label.textContent = `${i + 1}. ${e.label} (기준 ${e.threshold})`;
+      const val = document.createElement("span");
+      val.textContent = `${e.passed ? "✓" : "✕"} ${e.display}`;
+      val.style.color = e.passed ? "var(--emerald)" : "var(--danger)";
+      val.style.fontWeight = "700";
+      row.append(label, val);
+      evidenceChecklist.appendChild(row);
+    });
+  } else {
+    const row = document.createElement("div");
+    row.className = "checklist-item";
+    row.textContent = "측정 근거가 기록되지 않은 사건입니다 (이전 버전 기록).";
+    evidenceChecklist.appendChild(row);
+  }
 
-  chkMove.textContent = chk.is_moving ? "✓ 확인" : "✕ 미흡";
-  chkMove.style.color = chk.is_moving ? "var(--emerald)" : "var(--danger)";
-
-  chkRhythm.textContent = chk.is_rhythmic ? "✓ 확인" : "✕ 미흡";
-  chkRhythm.style.color = chk.is_rhythmic ? "var(--emerald)" : "var(--danger)";
-
-  chkDynamic.textContent = chk.is_dynamic ? "✓ 확인" : "✕ 미흡";
-  chkDynamic.style.color = chk.is_dynamic ? "var(--emerald)" : "var(--danger)";
-
-  chkSustained.textContent = chk.is_sustained ? "✓ 확인" : "✕ 미흡";
-  chkSustained.style.color = chk.is_sustained ? "var(--emerald)" : "var(--danger)";
-
-  // 판정 채택 근거 5종
+  // 판정 채택 사유
   modalReasonsList.innerHTML = "";
-  const reasons = item.reasons || [
-    "신체 12개 주요 관절 가속도 임계치(50점) 초과",
-    "골반 수직 변위 파형 리듬 주기성(BPM) 65% 이상 일치",
-    "상체 폭 대비 1.4배 이상의 사지 가동 범위 충족",
-    "3.0초 이상 지속적인 댄스 동작 유지",
-    "골반 대비 사지 상대 변위(Anti-Shake) 필터 통과"
-  ];
-
+  const reasons = Array.isArray(item.reasons) ? item.reasons : [];
+  if (item.includes_pre_roll) {
+    reasons.unshift("증거 영상: 감지 이전 장면 포함 (직전 세그먼트 연결)");
+  }
   reasons.forEach((r) => {
     const li = document.createElement("li");
     li.textContent = r;
@@ -439,7 +452,18 @@ async function fetchIncidents() {
 async function clearAllIncidents() {
   if (!confirm("모든 사건 기록 및 저장된 증거 영상을 초기화하시겠습니까?")) return;
   try {
-    await fetch("/api/incidents", { method: "DELETE" });
+    let token = sessionStorage.getItem("dw_admin_token") || "";
+    let res = await fetch("/api/incidents", { method: "DELETE", headers: { "X-Admin-Token": token } });
+    if (res.status === 403) {
+      token = prompt("서버에 관리자 토큰(DANCEWATCH_ADMIN_TOKEN)이 설정되어 있습니다. 토큰을 입력하세요:") || "";
+      if (!token) return;
+      res = await fetch("/api/incidents", { method: "DELETE", headers: { "X-Admin-Token": token } });
+      if (res.status === 403) {
+        alert("토큰이 올바르지 않습니다. 기록을 삭제하지 않았습니다.");
+        return;
+      }
+      try { sessionStorage.setItem("dw_admin_token", token); } catch (e) {}
+    }
   } catch (err) {}
   incidentsData = [];
   localStorage.removeItem(LOCAL_STORAGE_KEY);
@@ -491,7 +515,7 @@ async function exportAllEvidenceZip() {
           const res = await fetch(item.video_url);
           if (res.ok) {
             const blob = await res.blob();
-            folder.file(`${item.incident_id}_${item.camera_id}.webm`, blob);
+            folder.file(`${item.incident_id}_${item.camera_id}.${videoExt(item.video_url)}`, blob);
             successCount++;
           }
         } catch (e) {
@@ -549,6 +573,68 @@ function closeQrModal() {
   qrModal.classList.remove("active");
 }
 
+// 사건 목록 카드용 한 줄 요약
+function incidentSummary(item) {
+  const ev = Array.isArray(item.evidence) ? item.evidence : [];
+  if (ev.length) return `판정 근거 ${ev.filter(e => e.passed).length}/${ev.length} 충족`;
+  return item.reasons?.[0] || "춤 동작 감지";
+}
+
+// URL에서 영상 확장자 추출 (기본 mp4)
+function videoExt(url) {
+  const m = (url || "").match(/\.(mp4|webm|mov)(\?|$)/i);
+  return m ? m[1].toLowerCase() : "mp4";
+}
+
+// 시연용 가상 증거 영상: 캔버스에 춤추는 스틱 피규어를 그려 실제 영상 파일로 녹화
+async function recordDemoClip(durationMs = 3000) {
+  if (typeof MediaRecorder === "undefined") return null;
+  const c = document.createElement("canvas");
+  c.width = 640;
+  c.height = 360;
+  if (!c.captureStream) return null;
+  const g = c.getContext("2d");
+  const stream = c.captureStream(30);
+  const mime = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp8", "video/webm"]
+    .find(m => { try { return MediaRecorder.isTypeSupported(m); } catch (e) { return false; } }) || "";
+  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : {});
+  const chunks = [];
+  rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+  const stopped = new Promise(r => { rec.onstop = r; });
+
+  const line = (x1, y1, x2, y2) => { g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); };
+  const t0 = performance.now();
+  let raf = 0;
+  const draw = () => {
+    const t = (performance.now() - t0) / 1000;
+    g.fillStyle = "#0b0e14";
+    g.fillRect(0, 0, c.width, c.height);
+    const cx = 320, bob = Math.sin(t * 8) * 12, arm = Math.sin(t * 6) * 1.2;
+    g.strokeStyle = "#38bdf8";
+    g.lineWidth = 6;
+    g.lineCap = "round";
+    g.beginPath(); g.arc(cx, 110 + bob, 22, 0, Math.PI * 2); g.stroke();
+    line(cx, 132 + bob, cx, 220 + bob);
+    line(cx, 150 + bob, cx - 60 * Math.cos(arm), 150 + bob - 60 * Math.sin(arm));
+    line(cx, 150 + bob, cx + 60 * Math.cos(arm), 150 + bob - 60 * Math.sin(arm));
+    line(cx, 220 + bob, cx - 35 + Math.sin(t * 8) * 10, 300);
+    line(cx, 220 + bob, cx + 35 - Math.sin(t * 8) * 10, 300);
+    g.fillStyle = "#ef4444";
+    g.font = "bold 18px sans-serif";
+    g.fillText("DEMO · 시연용 가상 증거 영상", 20, 32);
+    g.fillStyle = "#ffffff";
+    g.fillText(new Date().toLocaleTimeString("ko-KR"), 20, 340);
+    raf = requestAnimationFrame(draw);
+  };
+  draw();
+  rec.start();
+  await new Promise(r => setTimeout(r, durationMs));
+  rec.stop();
+  await stopped;
+  cancelAnimationFrame(raf);
+  return new Blob(chunks, { type: rec.mimeType || mime || "video/webm" });
+}
+
 // 10. 발표 시연용 가상 춤 이벤트 트리거 (발표 안전망)
 async function triggerDemoSimulation() {
   const dummyMetadata = {
@@ -566,26 +652,44 @@ async function triggerDemoSimulation() {
       is_sustained: true
     },
     metrics: {
-      energy_level: 0.128,
+      energy_level: 1.12,
       bpm_estimate: 124,
       periodicity_score: 0.72,
-      analysis_duration_sec: 5.0,
-      person_count: 2
+      arm_span_ratio: 1.48,
+      limb_independence: 0.81,
+      motion_streak_sec: 4.2,
+      analysis_window_sec: 3.0,
+      person_count: 1
     },
-    reasons: [
-      "신체 12개 주요 관절 가속도 지표 78점 (임계치 50점 돌파)",
-      "골반 수직 바운스 주기성 124 BPM 감지 (일치율 72%)",
-      "상체 폭 대비 1.6배 이상의 사지 가동 범위(ROM) 충족",
-      "3.0초 롤링 윈도우 내 연속 춤 상태 유지",
-      "상대 변위 필터 통과 (카메라 흔들림 노이즈 0%)"
+    evidence: [
+      { key: "energy", label: "운동 에너지 지표", value: 78, display: "78점", threshold: "50점 이상", passed: true },
+      { key: "periodicity", label: "리듬 주기성", value: 0.72, display: "72%", threshold: "50% 이상", passed: true },
+      { key: "arm_span", label: "사지 가동 범위", value: 1.48, display: "1.48배", threshold: "몸통 길이의 1.25배 이상", passed: true },
+      { key: "sustained", label: "시간적 지속성", value: 4.2, display: "4.2초", threshold: "3.0초 이상 연속", passed: true },
+      { key: "anti_shake", label: "카메라 흔들림 면역 (사지 독립 가동율)", value: 0.81, display: "81%", threshold: "50% 이상", passed: true }
     ],
+    passed_count: 5,
+    reasons: ["[시연용 가상 사건] 아래 수치는 실제 측정값이 아닌 예시입니다."],
     user_agent: "Presentation Demo Client"
   };
 
-  // 1초 더미 비디오 블롭 생성
-  const dummyBlob = new Blob([new Uint8Array(1000)], { type: "video/webm" });
+  // 실제 재생 가능한 3초 시연용 영상 생성 (서버에서 MP4로 변환됨)
+  const origLabel = btnSimulateAlert.textContent;
+  btnSimulateAlert.disabled = true;
+  btnSimulateAlert.textContent = "⏺ 시연 영상 생성 중...";
+  let demoBlob = null;
+  try {
+    demoBlob = await recordDemoClip(3000);
+  } catch (e) {
+    console.warn("시연 영상 생성 실패:", e);
+  }
+  btnSimulateAlert.disabled = false;
+  btnSimulateAlert.textContent = origLabel;
+  if (!demoBlob) demoBlob = new Blob([new Uint8Array(1000)], { type: "video/webm" });
+
+  const demoExt = (demoBlob.type || "").includes("mp4") ? "mp4" : "webm";
   const formData = new FormData();
-  formData.append("video", dummyBlob, `${dummyMetadata.incident_id}.webm`);
+  formData.append("video", demoBlob, `${dummyMetadata.incident_id}.${demoExt}`);
   formData.append("metadata", JSON.stringify(dummyMetadata));
 
   try {

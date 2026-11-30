@@ -5,7 +5,7 @@
  * 기능:
  * 1. 온디바이스 MediaPipe 포즈 인식 및 3초 롤링 윈도우 판정 (poseEngine.js)
  * 2. 관제 센터 WebSocket 연결 및 1초 주기 라이브 썸네일/상태 하트비트 전송
- * 3. 최근 5초 비디오 순환 버퍼링 (MediaRecorder)
+ * 3. 5초 단위 완결 세그먼트 연속 녹화 (직전 세그먼트 보관 → 감지 이전 장면 포함)
  * 4. 춤 감지 시 백엔드 /api/incidents 로 증거 영상 및 정량 근거 지표 자동 업로드
  */
 
@@ -41,10 +41,17 @@ let isWsConnected = false;
 let poseEngine = null;
 let isLoopRunning = false;
 
-// 순환 비디오 레코더 (Ring Buffer for Evidence)
-let mediaRecorder = null;
-const ringBuffer = []; // { blob, timestamp }
-const MAX_BUFFER_DURATION_MS = 6000; // 최근 6초 분량 유지
+// 증거 영상 녹화: 5초 단위 "완결 파일" 세그먼트를 연속 녹화
+// (1초 청크 링버퍼는 앞쪽 헤더 청크가 잘려 나가 재생 불가 파일이 생성되던 문제가 있었음)
+// 직전에 완성된 세그먼트를 보관해 두었다가 감지 시 [직전 + 현재] 세그먼트를 함께 업로드하면
+// 서버가 하나의 MP4로 이어 붙인다 → 감지 이전(춤 시작 장면)까지 증거에 포함됨
+let segRecorder = null;
+let segStartTime = 0;
+let segMime = "";
+let lastSegmentBlob = null;  // 직전에 완성된 세그먼트
+let pendingIncident = null;  // 녹화 완료를 기다리는 사건 { metadata, prevBlob }
+const SEGMENT_MS = 5000;
+const POST_ROLL_MS = 2000;   // 감지 이후 최소 녹화 시간
 let lastIncidentUploadTime = 0;
 const INCIDENT_COOLDOWN_MS = 10000; // 동일 사건 중복 업로드 방지 쿨다운 (10초)
 
@@ -119,42 +126,71 @@ async function startCamera() {
   initMediaRecorder();
 }
 
-// 2. 비디오 순환 버퍼 초기화 (최근 5~6초 상시 녹화)
+// 2. 증거 녹화 초기화 (MP4 우선 → 미지원 기기는 WebM, 서버에서 MP4로 변환)
+function pickRecorderMime() {
+  const candidates = [
+    "video/mp4;codecs=avc1",
+    "video/mp4",
+    "video/webm;codecs=vp9",
+    "video/webm;codecs=vp8",
+    "video/webm"
+  ];
+  for (const m of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(m)) return m;
+    } catch (e) {}
+  }
+  return "";
+}
+
 function initMediaRecorder() {
+  if (!stream || typeof MediaRecorder === "undefined") {
+    console.warn("MediaRecorder 미지원 환경 (증거 영상 녹화 불가)");
+    return;
+  }
+  segMime = pickRecorderMime();
+  startSegment();
+}
+
+function startSegment() {
   if (!stream) return;
-  ringBuffer.length = 0;
-
-  let mimeType = "video/webm";
-  if (!MediaRecorder.isTypeSupported("video/webm")) {
-    if (MediaRecorder.isTypeSupported("video/mp4")) {
-      mimeType = "video/mp4";
-    }
-  }
-
+  const chunks = [];
+  let rec;
   try {
-    mediaRecorder = new MediaRecorder(stream, {
-      mimeType,
-      videoBitsPerSecond: 1200000
-    });
-
-    mediaRecorder.ondataavailable = (event) => {
-      if (event.data && event.data.size > 0) {
-        const now = Date.now();
-        ringBuffer.push({ blob: event.data, time: now });
-
-        // 최근 6초 이상 된 오래된 청크 제거
-        const cutoff = now - MAX_BUFFER_DURATION_MS;
-        while (ringBuffer.length > 0 && ringBuffer[0].time < cutoff) {
-          ringBuffer.shift();
-        }
-      }
-    };
-
-    // 1초 단위로 청크 분할 슬라이스 생성
-    mediaRecorder.start(1000);
+    const opts = { videoBitsPerSecond: 1500000 };
+    if (segMime) opts.mimeType = segMime;
+    rec = new MediaRecorder(stream, opts);
   } catch (err) {
-    console.warn("MediaRecorder 초기화 실패 (증거 영상 녹화 불가 환경):", err);
+    console.warn("MediaRecorder 생성 실패:", err);
+    return;
   }
+
+  rec.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+
+  rec.onstop = () => {
+    const type = rec.mimeType || segMime || "video/webm";
+    const blob = new Blob(chunks, { type });
+
+    // 사건이 대기 중이면 [직전 세그먼트 + 방금 완성된 세그먼트]를 증거로 업로드
+    if (pendingIncident && blob.size > 0) {
+      const { metadata, prevBlob } = pendingIncident;
+      pendingIncident = null;
+      uploadIncident(metadata, blob, prevBlob);
+    }
+    if (blob.size > 0) lastSegmentBlob = blob;
+
+    // 현재 활성 레코더일 때만 다음 세그먼트 이어서 녹화 (카메라 전환 시 중복 방지)
+    if (segRecorder === rec) startSegment();
+  };
+
+  segRecorder = rec;
+  segStartTime = Date.now();
+  rec.start(); // timeslice 없이 시작 → stop 시 헤더 포함 완결 파일 1개 생성
+  setTimeout(() => {
+    if (rec.state === "recording") rec.stop();
+  }, SEGMENT_MS);
 }
 
 // 카메라 상태 캐시 (루프와 하트비트 전송 분리)
@@ -245,6 +281,7 @@ async function triggerIncidentReport(metrics, windowMetrics) {
   lastIncidentUploadTime = now;
 
   // 배너 표시
+  alertBanner.textContent = "🚨 [춤 행위 적발] 증거 영상 녹화 완료 후 관제실로 전송합니다...";
   alertBanner.style.display = "block";
   statusDot.className = "status-dot danger";
 
@@ -253,32 +290,11 @@ async function triggerIncidentReport(metrics, windowMetrics) {
     if (isWsConnected) statusDot.className = "status-dot live";
   }, 4000);
 
-  // 링 버퍼에서 비디오 블롭 합성
-  if (ringBuffer.length === 0) {
-    console.warn("녹화 버퍼가 비어있음");
-    return;
-  }
-
-  const chunks = ringBuffer.map(item => item.blob);
-  const mimeType = chunks[0]?.type || "video/webm";
-  const videoBlob = new Blob(chunks, { type: mimeType });
-
-  // 법적/객관적 판정 근거 5종 구성
-  const reasons = [];
-  if (windowMetrics.avg_score >= 50) {
-    reasons.push(`운동 에너지 지표 ${Math.round(windowMetrics.avg_score)}점 (임계치 50점 이상 돌파)`);
-  }
-  if (windowMetrics.rates.rhythm >= 50) {
-    const bpm = metrics.bpm_estimate ? `${metrics.bpm_estimate} BPM` : "음악 비트 주기성";
-    reasons.push(`리듬 바운스 주기성 충족 (${bpm}, 신뢰도 ${Math.round(windowMetrics.rates.rhythm)}%)`);
-  }
-  if (windowMetrics.rates.dynamic >= 50) {
-    reasons.push(`사지 가동 범위(ROM) 상체 폭 대비 1.4배 초과 활성 동작`);
-  }
-  if (windowMetrics.rates.sustained >= 60) {
-    reasons.push(`최근 3.0초 롤링 윈도우 내 연속적인 춤 동작 유지`);
-  }
-  reasons.push("골반 대비 사지 상대 변위(Anti-Shake) 필터 통과 (카메라 흔들림 배제)");
+  // 판정 근거 5종: 실제 측정값과 기준값을 그대로 기록 (충족/미충족 모두 보고)
+  const evidence = buildEvidence(windowMetrics);
+  const reasons = evidence.map(e =>
+    `${e.passed ? "✓" : "✕"} ${e.label}: ${e.display} (기준 ${e.threshold})`
+  );
 
   const metadata = {
     incident_id: `INC-${camId}-${Date.now().toString().slice(-6)}`,
@@ -297,16 +313,65 @@ async function triggerIncidentReport(metrics, windowMetrics) {
     metrics: {
       energy_level: windowMetrics.avg_energy,
       bpm_estimate: metrics.bpm_estimate,
-      periodicity_score: metrics.periodicity_score,
-      analysis_duration_sec: 5.0,
+      periodicity_score: windowMetrics.evidence?.periodicity ?? 0,
+      arm_span_ratio: windowMetrics.evidence?.arm_span_ratio ?? 0,
+      limb_independence: windowMetrics.evidence?.limb_independence ?? 0,
+      motion_streak_sec: windowMetrics.evidence?.motion_streak_sec ?? 0,
+      analysis_window_sec: 3.0,
       person_count: metrics.person_count || 1
     },
+    evidence: evidence,
+    passed_count: evidence.filter(e => e.passed).length,
     reasons: reasons,
     user_agent: navigator.userAgent
   };
 
+  if (!segRecorder || segRecorder.state !== "recording") {
+    console.warn("녹화 중인 세그먼트가 없어 증거 영상 없이 보고할 수 없습니다.");
+    return;
+  }
+
+  // 현재 세그먼트(감지 시점 포함)가 끝나면 직전 세그먼트와 함께 업로드
+  // 세그먼트 종료까지 POST_ROLL_MS 보다 많이 남았으면 POST_ROLL_MS 후 조기 마감
+  pendingIncident = { metadata, prevBlob: lastSegmentBlob };
+  const rec = segRecorder;
+  const remaining = SEGMENT_MS - (Date.now() - segStartTime);
+  if (remaining > POST_ROLL_MS) {
+    setTimeout(() => {
+      if (segRecorder === rec && rec.state === "recording") rec.stop();
+    }, POST_ROLL_MS);
+  }
+}
+
+// 판정 근거 기준값 (README "춤 판정의 5대 객관적 근거" 표와 동일)
+const EVIDENCE_CRITERIA = [
+  { key: "energy", label: "운동 에너지 지표", threshold: "50점 이상",
+    value: wm => wm.avg_score, display: v => `${Math.round(v)}점`, pass: v => v >= 50 },
+  { key: "periodicity", label: "리듬 주기성", threshold: "50% 이상",
+    value: wm => wm.evidence?.periodicity ?? 0, display: v => `${Math.round(v * 100)}%`, pass: v => v >= 0.5 },
+  { key: "arm_span", label: "사지 가동 범위", threshold: "몸통 길이의 1.25배 이상",
+    value: wm => wm.evidence?.arm_span_ratio ?? 0, display: v => `${v.toFixed(2)}배`, pass: v => v >= 1.25 },
+  { key: "sustained", label: "시간적 지속성", threshold: "3.0초 이상 연속",
+    value: wm => wm.evidence?.motion_streak_sec ?? 0, display: v => `${v.toFixed(1)}초`, pass: v => v >= 3.0 },
+  { key: "anti_shake", label: "카메라 흔들림 면역 (사지 독립 가동율)", threshold: "50% 이상",
+    value: wm => wm.evidence?.limb_independence ?? 0, display: v => `${Math.round(v * 100)}%`, pass: v => v >= 0.5 }
+];
+
+function buildEvidence(windowMetrics) {
+  return EVIDENCE_CRITERIA.map(c => {
+    const v = Number(c.value(windowMetrics)) || 0;
+    return { key: c.key, label: c.label, value: v, display: c.display(v), threshold: c.threshold, passed: c.pass(v) };
+  });
+}
+
+async function uploadIncident(metadata, videoBlob, prevBlob) {
+  const ext = (videoBlob.type || "").includes("mp4") ? "mp4" : "webm";
   const formData = new FormData();
-  formData.append("video", videoBlob, `${metadata.incident_id}.webm`);
+  formData.append("video", videoBlob, `${metadata.incident_id}.${ext}`);
+  if (prevBlob && prevBlob.size > 0) {
+    const prevExt = (prevBlob.type || "").includes("mp4") ? "mp4" : "webm";
+    formData.append("video_prev", prevBlob, `${metadata.incident_id}_prev.${prevExt}`);
+  }
   formData.append("metadata", JSON.stringify(metadata));
 
   try {
