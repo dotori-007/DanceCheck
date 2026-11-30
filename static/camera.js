@@ -49,7 +49,7 @@ let segRecorder = null;
 let segStartTime = 0;
 let segMime = "";
 let lastSegmentBlob = null;  // 직전에 완성된 세그먼트
-let pendingIncident = null;  // 녹화 완료를 기다리는 사건 { metadata, prevBlob }
+let pendingIncident = null;  // 녹화 완료를 기다리는 사건 { metadata, prevBlob, reportPromise, panelPromise }
 const SEGMENT_MS = 5000;
 const POST_ROLL_MS = 2000;   // 감지 이후 최소 녹화 시간
 let lastIncidentUploadTime = 0;
@@ -176,10 +176,11 @@ function startSegment() {
 
     // 사건이 대기 중이면 [직전 세그먼트 + 방금 완성된 세그먼트]를 증거로 업로드
     if (pendingIncident && blob.size > 0) {
-      const { prevBlob, reportPromise, panelPromise } = pendingIncident;
+      const { metadata, prevBlob, reportPromise, panelPromise } = pendingIncident;
       pendingIncident = null;
       Promise.all([reportPromise, panelPromise]).then(([incidentId, panelBlob]) => {
-        if (incidentId) uploadIncidentVideo(incidentId, blob, prevBlob, panelBlob);
+        // 기록 전송이 실패했어도 영상 업로드 시 메타데이터로 서버가 기록을 만든다
+        uploadIncidentVideo(incidentId || metadata.incident_id, blob, prevBlob, panelBlob, metadata);
       });
     }
     if (blob.size > 0) lastSegmentBlob = blob;
@@ -362,7 +363,7 @@ async function reportIncident(metadata, videoExpected) {
 }
 
 // (2) 증거 영상 첨부 (서버가 백그라운드에서 MP4 변환 + 판정 근거 패널 합성)
-async function uploadIncidentVideo(incidentId, videoBlob, prevBlob, panelBlob) {
+async function uploadIncidentVideo(incidentId, videoBlob, prevBlob, panelBlob, metadata) {
   const makeForm = () => {
     const formData = new FormData();
     const ext = (videoBlob.type || "").includes("mp4") ? "mp4" : "webm";
@@ -373,6 +374,10 @@ async function uploadIncidentVideo(incidentId, videoBlob, prevBlob, panelBlob) {
     }
     if (panelBlob && panelBlob.size > 0) {
       formData.append("panel", panelBlob, `${incidentId}_panel.png`);
+    }
+    // 서버 재시작으로 기록이 사라졌을 때 복원용
+    if (metadata) {
+      formData.append("metadata", JSON.stringify({ ...metadata, incident_id: incidentId }));
     }
     return formData;
   };
@@ -446,7 +451,7 @@ async function triggerIncidentReport(metrics, windowMetrics) {
       ? window.DanceWatchPanel.render({ ...metadata, incident_id: id || metadata.incident_id }).catch(() => null)
       : null
   );
-  pendingIncident = { prevBlob: lastSegmentBlob, reportPromise, panelPromise };
+  pendingIncident = { metadata, prevBlob: lastSegmentBlob, reportPromise, panelPromise };
   const rec = segRecorder;
   const remaining = SEGMENT_MS - (Date.now() - segStartTime);
   if (remaining > POST_ROLL_MS) {

@@ -707,10 +707,19 @@ async def attach_incident_video(
     video: UploadFile = File(...),
     video_prev: Optional[UploadFile] = File(None),
     panel: Optional[UploadFile] = File(None),
+    metadata: Optional[str] = Form(None),
 ):
     incident_id = sanitize_id(incident_id)
-    if not incident_id or not await find_incident(incident_id):
+    if not incident_id:
         raise HTTPException(status_code=404, detail="해당 사건 기록이 없습니다.")
+    if not await find_incident(incident_id):
+        # 기록 후 영상이 오기 전에 서버가 재시작/재배포된 경우(디스크 초기화):
+        # 영상과 함께 온 메타데이터로 사건 기록을 복원한다.
+        if not metadata:
+            raise HTTPException(status_code=404, detail="해당 사건 기록이 없습니다.")
+        data = parse_metadata(metadata)
+        data["incident_id"] = incident_id
+        await insert_incident(build_incident_record(data, "pending"))
     paths = store_uploads(incident_id, video, video_prev, panel)
     record = await update_incident(incident_id, {"video_status": "processing"})
     if record:

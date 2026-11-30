@@ -373,6 +373,33 @@ class CameraLiveTests(ServerTestBase):
         self.assertNotIn("CAM-S", mgr.cameras)
 
 
+class VideoUpsertTests(ServerTestBase):
+    """기록 후 서버가 재시작되어 기록이 사라져도 영상 첨부 시 메타데이터로 복원"""
+
+    def test_attach_recreates_missing_record(self):
+        clip = os.path.join(self.tmp, "clip.webm")
+        make_clip(clip, "320x240", "red", 1.0)
+        meta = {"incident_id": "INC-LOST-1", "camera_id": "CAM-09", "dance_score": 66}
+        with open(clip, "rb") as f:
+            r = self.client.post("/api/incidents/INC-LOST-1/video",
+                                 files={"video": ("c.webm", f, "video/webm")},
+                                 data={"metadata": json.dumps(meta)})
+        self.assertEqual(r.status_code, 202, r.text)
+        rec = self.client.get("/api/incidents").json()[0]
+        self.assertEqual(rec["incident_id"], "INC-LOST-1")
+        self.assertEqual(rec["camera_id"], "CAM-09")
+        self.assertEqual(rec["dance_score"], 66.0)
+        self.assertEqual(rec["video_status"], "ready")
+
+    def test_attach_without_metadata_still_404(self):
+        clip = os.path.join(self.tmp, "clip.webm")
+        make_clip(clip, "320x240", "red", 1.0)
+        with open(clip, "rb") as f:
+            r = self.client.post("/api/incidents/INC-LOST-2/video",
+                                 files={"video": ("c.webm", f, "video/webm")})
+        self.assertEqual(r.status_code, 404)
+
+
 class ExportTests(ServerTestBase):
     """증거 영상 개별 다운로드 / 전체 ZIP 내보내기 (서버에서 attachment 로 전송)"""
 
