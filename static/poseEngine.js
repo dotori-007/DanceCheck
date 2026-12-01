@@ -1,19 +1,42 @@
 /**
  * DanceCheck - poseEngine.js
  * MediaPipe Pose Landmarker Lite 기반 실시간 브라우저 AI 및 객관적 춤 판정 엔진
- * 100% 클라이언트 연산 (모바일 가로/세로 모드 완벽 대응)
- * 
- * 주요 개선:
- * 1. [1인 다중 중복 인식 차단(NMS)] 근접 중복 포즈 필터링으로 1명이 여러 명으로 뜨는 고스트 현상 제거
- * 2. [가로모드 완벽 대응] Video Aspect Ratio 등방성 거리 계산 및 화면 회전 시 안정적 추적
- * 3. [최근 3초 롤링 윈도우 평균 판정] 순간적 멈춤/오차에 흔들리지 않고 3초간의 체크리스트 평균 충족률 및 평균 댄스 점수로 춤 여부 확정
- * 4. [FPS 최적화] Canvas shadowBlur 배제 및 듀얼 스트로크 초고속 렌더링 유지
+ * 100% 클라이언트 연산 (모바일 가로/세로 모드 대응)
+ *
+ * 판정 구조
+ * 1. [사람별 3초 판정] 사람마다 독립된 3초 롤링 윈도우로 판정 → 여러 명의 움직임이 합쳐져 춤으로 오판되지 않음
+ * 2. [시간 기준 정규화] 이동량을 "30fps 1프레임 이동량"으로 환산 → 휴대폰 fps(10~60)가 달라도 같은 동작 = 같은 판정
+ * 3. [상반신 모드] 하체가 가려져도 어깨+팔이 보이면 판정 (골반 신호가 없으므로 기준을 한 단계 엄격하게)
+ * 4. [확정 지연] 3초 윈도우가 2.5초 이상 채워지고, 춤 판정이 1초 이상 유지되어야 사건 확정(confirmed)
+ * 5. [판정 근거 = 판정 조건] 엔진이 판정에 실제로 쓴 조건(checks)을 그대로 내보내 화면/증거 영상에 표시
+ * 6. [중복 인식 차단(NMS)] 근접 중복 포즈 필터링으로 1명이 여러 명으로 뜨는 고스트 현상 제거
  */
 
 import {
   PoseLandmarker,
   FilesetResolver
 } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/**
+ * 판정 설정 (현장 보정 시 이 값만 조정)
+ * 에너지/속도 관련 임계값은 모두 "30fps 기준 1프레임 이동량(몸통 길이 대비)" 단위
+ */
+export const JUDGE_CONFIG = {
+  refFrameMs: 1000 / 30,   // 정규화 기준 프레임 간격
+  windowMs: 3000,          // 사람별 롤링 윈도우 길이
+  minCoverageMs: 2500,     // 윈도우에 최소 이만큼의 데이터가 쌓여야 판정
+  confirmMs: 1000,         // 춤 판정이 이 시간 이상 유지되어야 사건 확정
+  confirmGapMs: 700,       // 확정 대기 중 허용되는 짧은 끊김
+  trackLostMs: 1200,       // 이 시간 동안 안 보이면 인물 추적 삭제
+  matchRadius: 0.14,       // 프레임 간 동일 인물 매칭 반경 (화면 비율)
+  rhythmHistoryMs: 2000,   // 리듬 분석 구간
+  // 3초 윈도우 판정 기준 (모두 충족해야 춤)
+  full:  { body: 45, moving: 50, energy: 0.65, score: 52, rhythm: 35, dynamic: 35, sustained: 40 },
+  // 상반신 모드: 골반/다리 신호가 없으므로 점수 기준 상향 + 지속성만으로는 인정하지 않음
+  upper: { body: 45, moving: 50, energy: 0.65, score: 56, rhythm: 35, dynamic: 35, sustained: null }
+};
+
+const REF_MS = JUDGE_CONFIG.refFrameMs;
 
 // 다인원 모션 캡처 스튜디오 팔레트 (Professional Motion Capture Studio)
 const PERSON_PALETTES = [
@@ -23,30 +46,157 @@ const PERSON_PALETTES = [
   { stroke: "#f59e0b", glowLine: "rgba(245, 158, 11, 0.25)", head: "#fbbf24", joint: "#ffffff", core: "#d97706" }
 ];
 
+const vis = (lm, i) => (lm && lm[i] && lm[i].visibility) || 0;
+const round2 = v => Math.round(v * 100) / 100;
+
+/** 포즈의 신체 인식 형태: 전신(full) / 상반신(upper) / 판정 불가(null) */
+function poseGeometry(landmarks, aspectRatio) {
+  const ls = landmarks[11], rs = landmarks[12], lh = landmarks[23], rh = landmarks[24];
+  if (!ls || !rs) return null;
+  const shoulderVis = (vis(landmarks, 11) + vis(landmarks, 12)) / 2;
+  const hipVis = (vis(landmarks, 23) + vis(landmarks, 24)) / 2;
+  const armVis = (vis(landmarks, 13) + vis(landmarks, 14) + vis(landmarks, 15) + vis(landmarks, 16)) / 4;
+  const neckX = (ls.x + rs.x) / 2, neckY = (ls.y + rs.y) / 2;
+  const hipX = (lh && rh) ? (lh.x + rh.x) / 2 : neckX;
+  const hipY = (lh && rh) ? (lh.y + rh.y) / 2 : neckY;
+  const torsoH = hipY - neckY;
+  const shoulderWidth = Math.abs((ls.x - rs.x) * aspectRatio);
+  return { shoulderVis, hipVis, armVis, neckX, neckY, hipX, hipY, torsoH, shoulderWidth };
+}
+
+/** 3초 판정 기준 표 → 판정 근거(checks) 생성. 엔진 판정과 화면 근거가 항상 같은 값을 쓴다 */
+function buildChecks(C, rates, avgEnergy, avgScore) {
+  const parts = [
+    { key: "rhythm", value: rates.rhythm, th: C.rhythm },
+    { key: "dynamic", value: rates.dynamic, th: C.dynamic }
+  ];
+  if (C.sustained != null) parts.push({ key: "sustained", value: rates.sustained, th: C.sustained });
+  let best = parts[0];
+  for (const p of parts) if (p.value / p.th > best.value / best.th) best = p;
+  const signal = round2(best.value / best.th);
+  return [
+    { key: "body", value: rates.body, th: C.body, passed: rates.body >= C.body },
+    { key: "moving", value: rates.moving, th: C.moving, passed: rates.moving >= C.moving },
+    { key: "energy", value: avgEnergy, th: C.energy, passed: avgEnergy >= C.energy },
+    { key: "score", value: avgScore, th: C.score, passed: avgScore >= C.score },
+    { key: "signal", value: signal, th: 1, passed: parts.some(p => p.value >= p.th),
+      detail: { best: best.key, rhythm: rates.rhythm, dynamic: rates.dynamic,
+                sustained: C.sustained != null ? rates.sustained : null,
+                th_rhythm: C.rhythm, th_dynamic: C.dynamic, th_sustained: C.sustained } }
+  ];
+}
+
+function emptyWindowMetrics(verdictText = "인물 감지 대기 중") {
+  const rates = { body: 0, moving: 0, rhythm: 0, dynamic: 0, sustained: 0 };
+  return {
+    is_dancing: false,
+    confirmed: false,
+    verdict_text: verdictText,
+    avg_score: 0,
+    avg_energy: 0,
+    active_count: 0,
+    rates,
+    body_mode: null,
+    coverage_sec: 0,
+    checks: buildChecks(JUDGE_CONFIG.full, rates, 0, 0),
+    evidence: { periodicity: 0, arm_span_ratio: 0, limb_independence: 0, motion_streak_sec: 0 }
+  };
+}
+
+/** 한 사람의 3초 윈도우 기록으로 춤 여부 판정 */
+function evaluateWindow(win, streakSec) {
+  const total = win.length;
+  if (!total) return emptyWindowMetrics();
+
+  const pct = key => Math.round((win.filter(w => w[key]).length / total) * 100);
+  const rates = { body: pct("body"), moving: pct("moving"), rhythm: pct("rhythm"), dynamic: pct("dynamic"), sustained: pct("sustained") };
+  const avgScore = Math.round(win.reduce((a, w) => a + w.score, 0) / total);
+  const avgEnergy = round2(win.reduce((a, w) => a + w.energy, 0) / total);
+
+  // 윈도우 안에서 더 많이 쓰인 인식 형태 기준으로 판정 (전신/상반신)
+  const upperN = win.filter(w => w.body && w.mode === "upper").length;
+  const fullN = win.filter(w => w.body && w.mode === "full").length;
+  const bodyMode = upperN + fullN === 0 ? null : (upperN > fullN ? "upper" : "full");
+  const C = bodyMode === "upper" ? JUDGE_CONFIG.upper : JUDGE_CONFIG.full;
+
+  const checks = buildChecks(C, rates, avgEnergy, avgScore);
+  const allPassed = checks.every(c => c.passed);
+  const coverageMs = win[total - 1].t - win[0].t;
+  const covered = coverageMs >= JUDGE_CONFIG.minCoverageMs;
+  const isDancing = allPassed && covered;
+
+  // 화면 표시용 충족 항목 수 (판정에는 쓰지 않음)
+  let activeCount = 0;
+  if (rates.body >= 50) activeCount++;
+  if (rates.moving >= 50) activeCount++;
+  if (rates.rhythm >= 40) activeCount++;
+  if (rates.dynamic >= 40) activeCount++;
+  if (rates.sustained >= 45) activeCount++;
+
+  let verdictText = "🧍 정지 상태 (Idle)";
+  if (rates.body < 40) {
+    verdictText = "몸 인식 필요 (어깨와 팔이 보이게 서주세요)";
+  } else if (isDancing) {
+    verdictText = bodyMode === "upper" ? "🔥 춤 감지 중! (상반신 판정)" : "🔥 춤 감지 중! (Dancing)";
+  } else if (allPassed) {
+    verdictText = "⏳ 춤 동작 확인 중...";
+  } else if (rates.moving >= 30 || avgEnergy >= 0.40) {
+    verdictText = "🚶 단순 행동/움직임 중";
+  }
+
+  // 증거 리포트용 실측 지표 (움직임이 있는 프레임 기준)
+  const movingFrames = win.filter(w => w.body && w.moving);
+  const mean = arr => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+  const percentile = (arr, q) => {
+    if (!arr.length) return 0;
+    const sorted = [...arr].sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+  };
+
+  return {
+    is_dancing: isDancing,
+    confirmed: false,
+    verdict_text: verdictText,
+    avg_score: avgScore,
+    avg_energy: avgEnergy,
+    active_count: activeCount,
+    rates,
+    body_mode: bodyMode,
+    coverage_sec: round2(coverageMs / 1000),
+    checks,
+    evidence: {
+      periodicity: round2(mean(movingFrames.map(w => w.periodicity))),
+      arm_span_ratio: round2(percentile(movingFrames.map(w => w.armSpan), 0.9)),
+      limb_independence: round2(mean(movingFrames.map(w => w.independence))),
+      motion_streak_sec: Math.round(streakSec * 10) / 10
+    }
+  };
+}
+
 /**
- * 인원별 독립 시계열 움직임 추적 클래스
+ * 인원별 독립 시계열 움직임 추적 + 사람별 3초 판정
  */
 class PersonTrack {
   constructor(id) {
     this.id = id;
-    this.lastSeen = performance.now();
-    this.lostFrames = 0;
+    this.lastSeen = 0;      // 마지막으로 보인 프레임 시각 (ms)
+    this.prevTs = null;
 
-    // 시계열 링 버퍼 (약 60프레임 = 2초)
+    // 리듬 분석용 최근 2초 기록
     this.history = [];
-    this.maxHistory = 60;
 
     // 관절 이전 위치
     this.prevJoints = null;
     this.torsoHeight = 0.2;
 
-    // 에너지 및 지속 시간
+    // 에너지 및 지속 시간 (지속 누적치는 30fps 프레임 환산, 0~120)
     this.instantEnergy = 0;
     this.smoothEnergy = 0;
-    this.danceHoldFrames = 0;
-    this.sustainedDanceFrames = 0;
+    this.danceHoldUntil = 0;
+    this.sustainedLevel = 0;
 
     // 평가 상태
+    this.bodyMode = null;   // "full" | "upper" | null
     this.isBodyDetected = false;
     this.isMoving = false;
     this.isRhythmic = false;
@@ -57,102 +207,121 @@ class PersonTrack {
     this.bpm = null;
 
     // 증거 리포트용 실측 지표
-    this.periodicity = 0;     // 리듬 규칙성 (0~1, 피크 간격 변동계수 기반)
-    this.armSpan = 0;         // 양 손목 간 거리 / 몸통 길이
-    this.limbIndependence = 0; // 골반 이동 대비 사지 상대 변위 비율 (0~1, 지수평활)
+    this.periodicity = 0;      // 리듬 규칙성 (0~1, 피크 간격 변동계수 기반)
+    this.armSpan = 0;          // 양 손목 간 거리 / 몸통 길이
+    this.limbIndependence = 0; // 몸 전체 이동 대비 사지 상대 변위 비율 (0~1, 지수평활)
+
+    // 사람별 3초 판정
+    this.window = [];
+    this.motionStreakStart = null;
+    this.lastMovingTs = null;
+    this.windowMetrics = emptyWindowMetrics();
+  }
+
+  clearFlags() {
+    this.isMoving = false;
+    this.isRhythmic = false;
+    this.isDynamic = false;
+    this.isDancing = false;
+    this.bpm = null;
   }
 
   update(landmarks, timestamp, head, aspectRatio = 1.0) {
-    this.lastSeen = performance.now();
-    this.lostFrames = 0;
+    this.lastSeen = timestamp;
+    // 30fps 보다 빠른 프레임은 건너뛰고 최소 1/30초 간격으로 이동량을 잰다
+    // (프레임마다 생기는 인식 떨림이 고fps 에서 움직임으로 커지는 것을 방지)
+    if (this.prevTs != null && timestamp - this.prevTs < REF_MS * 0.9) return;
+    // 프레임 간격 → 30fps 기준 환산 계수
+    const dt = this.prevTs == null ? REF_MS : Math.min(250, timestamp - this.prevTs);
+    this.prevTs = timestamp;
+    const f = dt / REF_MS;          // 이번 프레임이 30fps 프레임 몇 개 분량인지
+    const k = 1 / f;                // 이동량 → 30fps 1프레임 이동량 환산
 
+    const g = poseGeometry(landmarks, aspectRatio);
     const ls = landmarks[11], rs = landmarks[12];
-    const lh = landmarks[23], rh = landmarks[24];
     const lw = landmarks[15], rw = landmarks[16];
     const le = landmarks[13], re = landmarks[14];
 
-    const shoulderVis = ((ls?.visibility || 0) + (rs?.visibility || 0)) / 2;
-    const hipVis = ((lh?.visibility || 0) + (rh?.visibility || 0)) / 2;
+    // 신체 인식 형태 판정
+    let mode = null;
+    if (g) {
+      const isCloseUp = g.hipY > 0.99 || g.torsoH < 0.08 || g.shoulderWidth > 0.85;
+      if (g.shoulderVis >= 0.45 && g.hipVis >= 0.35 && !isCloseUp) {
+        mode = "full";
+      } else if (g.shoulderVis >= 0.5 && g.armVis >= 0.5 && g.shoulderWidth >= 0.04 && g.shoulderWidth <= 0.85) {
+        mode = "upper"; // 하체가 가려졌거나 화면 밖: 어깨+팔로 판정
+      }
+    }
 
-    const shoulderCenterY = (ls && rs) ? (ls.y + rs.y) / 2 : 0;
-    const hipCenterY = (lh && rh) ? (lh.y + rh.y) / 2 : 0;
-    const torsoH = hipCenterY - shoulderCenterY;
-    const shoulderWidth = (ls && rs) ? Math.abs((ls.x - rs.x) * aspectRatio) : 0;
-
-    // 전신 코어 검출 유효성 검사 (가로/세로 모드 비율 정규화 적용)
-    // 가로 모드에서도 어깨와 골반이 보이면 정상 인식되도록 임계치 최적화
-    const isCloseUp = hipVis < 0.35 ||
-                      hipCenterY > 0.99 ||
-                      torsoH < 0.08 ||
-                      shoulderWidth > 0.85;
-
-    this.isBodyDetected = shoulderVis >= 0.45 && hipVis >= 0.35 && !isCloseUp;
+    if (mode !== this.bodyMode) this.prevJoints = null; // 기준점이 바뀌므로 이동량 계산을 새로 시작
+    this.bodyMode = mode;
+    this.isBodyDetected = mode !== null;
 
     if (!this.isBodyDetected) {
       this.instantEnergy = 0;
-      this.smoothEnergy *= 0.85;
-      this.danceHoldFrames = Math.max(0, this.danceHoldFrames - 2);
-      this.danceScore = Math.max(0, this.danceScore - 4);
-      this.isDancing = false;
-      this.isMoving = false;
+      this.smoothEnergy *= Math.pow(0.85, f);
+      this.danceHoldUntil -= dt;
+      this.danceScore = Math.max(0, this.danceScore - 4 * f);
+      this.clearFlags();
       return;
     }
 
-    this.torsoHeight = Math.max(0.10, torsoH);
-    const scale = this.torsoHeight;
+    // 몸 크기 기준(스케일)과 코어 기준점: 전신 = 몸통 길이/골반, 상반신 = 어깨폭/어깨 중심
+    const scale = mode === "full" ? Math.max(0.10, g.torsoH) : Math.max(0.10, g.shoulderWidth * 1.25);
+    const coreX = mode === "full" ? g.hipX : g.neckX;
+    const coreY = mode === "full" ? g.hipY : g.neckY;
+    this.torsoHeight = scale;
 
-    // 사지 및 코어 2D 등방성 변위 에너지 계산 (aspectRatio 적용)
-    // [핵심 1] 순간이동/트래킹 스왑 이상치 거부 (Anti-Teleportation Gate)
-    // [핵심 2] 멈춰있는 사진/카메라 흔들림 원천 무효화 (Relative Articulation Filter)
+    const snapshot = () => ({
+      lwX: lw?.x || 0, lwY: lw?.y || 0,
+      rwX: rw?.x || 0, rwY: rw?.y || 0,
+      leX: le?.x || 0, leY: le?.y || 0,
+      reX: re?.x || 0, reY: re?.y || 0,
+      coreX, coreY,
+      headX: head?.x || 0,
+      headY: head?.y || 0,
+      nx: g.neckX, ny: g.neckY
+    });
+
     let currentEnergy = 0;
     let wristVelocity = 0;
     let relativeLimbMotion = 0;
 
     if (this.prevJoints) {
-      // 1. 코어(골반/상체) 이동 벡터 계산
-      const hipDx = ((lh?.x + rh?.x)/2 - this.prevJoints.hipX) * aspectRatio;
-      const hipDy = hipCenterY - this.prevJoints.hipY;
-      const rawHipDist = Math.hypot(hipDx, hipDy) / scale;
+      const p = this.prevJoints;
+      // 1. 코어 이동 벡터
+      const coreDx = (coreX - p.coreX) * aspectRatio;
+      const coreDy = coreY - p.coreY;
+      const rawCoreDist = Math.hypot(coreDx, coreDy) / scale;
 
-      // [순간이동/트래킹 스왑 이상치 거부]
-      // 1/30초만에 코어가 화면의 14% 이상 급격히 튀는 것은 사진 내 리그 스왑/깜빡임이므로 에너지 0 처리
-      if (rawHipDist > 0.14) {
+      // [순간이동/트래킹 스왑 이상치 거부] 프레임 간격이 길면 그만큼 허용폭을 늘림
+      if (rawCoreDist > 0.14 * Math.max(1, f)) {
         this.instantEnergy = 0;
-        this.prevJoints = {
-          lwX: lw?.x || 0, lwY: lw?.y || 0,
-          rwX: rw?.x || 0, rwY: rw?.y || 0,
-          leX: le?.x || 0, leY: le?.y || 0,
-          reX: re?.x || 0, reY: re?.y || 0,
-          hipX: (lh && rh) ? (lh.x + rh.x) / 2 : 0,
-          hipY: hipCenterY,
-          headX: head?.x || 0,
-          headY: head?.y || 0,
-          cx: (ls.x + rs.x + lh.x + rh.x) / 4,
-          cy: (ls.y + rs.y + lh.y + rh.y) / 4
-        };
+        this.prevJoints = snapshot();
         return;
       }
 
       const deadband = (dist, thresh) => (dist < thresh ? 0 : dist - thresh * 0.7);
+      const mv = (x1, y1, x0, y0) => Math.hypot((x1 - x0) * aspectRatio, y1 - y0) / scale * k;
+      const rel = (x1, y1, x0, y0) => Math.hypot((x1 - x0) * aspectRatio - coreDx, (y1 - y0) - coreDy) / scale * k;
 
-      const rawLw = Math.hypot((lw?.x - this.prevJoints.lwX) * aspectRatio, (lw?.y - this.prevJoints.lwY)) / scale;
-      const rawRw = Math.hypot((rw?.x - this.prevJoints.rwX) * aspectRatio, (rw?.y - this.prevJoints.rwY)) / scale;
-      const rawLe = Math.hypot((le?.x - this.prevJoints.leX) * aspectRatio, (le?.y - this.prevJoints.leY)) / scale;
-      const rawRe = Math.hypot((re?.x - this.prevJoints.reX) * aspectRatio, (re?.y - this.prevJoints.reY)) / scale;
-      const rawHead = head ? Math.hypot((head.x - this.prevJoints.headX) * aspectRatio, head.y - this.prevJoints.headY) / scale : 0;
+      const rawLw = mv(lw?.x, lw?.y, p.lwX, p.lwY);
+      const rawRw = mv(rw?.x, rw?.y, p.rwX, p.rwY);
+      const rawLe = mv(le?.x, le?.y, p.leX, p.leY);
+      const rawRe = mv(re?.x, re?.y, p.reX, p.reY);
+      const coreDist = rawCoreDist * k;
+      const rawHead = head ? mv(head.x, head.y, p.headX, p.headY) : 0;
 
-      // [사진/카메라 흔들림 원천 차단] 몸통 중심 대비 사지의 '상대적 관절 굴절량'
-      // 사진을 들고 있거나 카메라가 흔들릴 때는 몸 전체가 동일 벡터로 움직이므로 상대 변위는 0
-      const relLw = Math.hypot((lw?.x - this.prevJoints.lwX) * aspectRatio - hipDx, (lw?.y - this.prevJoints.lwY) - hipDy) / scale;
-      const relRw = Math.hypot((rw?.x - this.prevJoints.rwX) * aspectRatio - hipDx, (rw?.y - this.prevJoints.rwY) - hipDy) / scale;
-      const relHead = head ? Math.hypot((head.x - this.prevJoints.headX) * aspectRatio - hipDx, (head.y - this.prevJoints.headY) - hipDy) / scale : 0;
+      // [사진/카메라 흔들림 차단] 몸통 중심 대비 사지의 상대 변위
+      const relLw = rel(lw?.x, lw?.y, p.lwX, p.lwY);
+      const relRw = rel(rw?.x, rw?.y, p.rwX, p.rwY);
+      const relHead = head ? rel(head.x, head.y, p.headX, p.headY) : 0;
 
-      // 관절별 미세 노이즈 데드밴드 적용
       const dLw = deadband(rawLw, 0.026);
       const dRw = deadband(rawRw, 0.026);
       const dLe = deadband(rawLe, 0.020);
       const dRe = deadband(rawRe, 0.020);
-      const dHip = deadband(rawHipDist, 0.016);
+      const dCore = deadband(coreDist, 0.016);
       const dHead = deadband(rawHead, 0.016);
 
       const dRelLw = deadband(relLw, 0.022);
@@ -164,58 +333,39 @@ class PersonTrack {
 
       // 사지 독립 가동율: 몸 전체가 같이 움직이는 강체 이동(카메라 흔들림)이면 0에 가까움
       const relSum = relLw + relRw + relHead;
-      const rigidSum = rawHipDist * 3;
+      const rigidSum = coreDist * 3;
       if (relSum + rigidSum > 0.03) {
-        const frameIndependence = relSum / (relSum + rigidSum);
-        this.limbIndependence = this.limbIndependence * 0.9 + frameIndependence * 0.1;
+        const a = Math.pow(0.9, f);
+        this.limbIndependence = this.limbIndependence * a + (relSum / (relSum + rigidSum)) * (1 - a);
       }
 
-      // 만약 관절 굴절이 전혀 없는 강체 이동(사진 흔들림 / 카메라 자체 떨림)인 경우 에너지를 85% 감쇄
+      // 관절 굴절이 거의 없는 강체 이동(사진 흔들림/카메라 떨림)은 에너지 85% 감쇄
       const articulationFactor = relativeLimbMotion < 0.018 ? 0.15 : 1.0;
-
-      currentEnergy = (dLw * 1.5 + dRw * 1.5 + dLe * 0.9 + dRe * 0.9 + dHip * 1.8 * articulationFactor + dHead * 0.8) * 5.0 * articulationFactor;
+      currentEnergy = (dLw * 1.5 + dRw * 1.5 + dLe * 0.9 + dRe * 0.9 + dCore * 1.8 * articulationFactor + dHead * 0.8) * 5.0 * articulationFactor;
     }
 
-    this.instantEnergy = parseFloat(currentEnergy.toFixed(2));
+    this.instantEnergy = round2(currentEnergy);
+    this.prevJoints = snapshot();
 
-    this.prevJoints = {
-      lwX: lw?.x || 0, lwY: lw?.y || 0,
-      rwX: rw?.x || 0, rwY: rw?.y || 0,
-      leX: le?.x || 0, leY: le?.y || 0,
-      reX: re?.x || 0, reY: re?.y || 0,
-      hipX: (lh && rh) ? (lh.x + rh.x) / 2 : 0,
-      hipY: hipCenterY,
-      headX: head?.x || 0,
-      headY: head?.y || 0,
-      cx: ((ls?.x || 0.5) + (rs?.x || 0.5) + (lh?.x || 0.5) + (rh?.x || 0.5)) / 4,
-      cy: ((ls?.y || 0.5) + (rs?.y || 0.5) + (lh?.y || 0.5) + (rh?.y || 0.5)) / 4
-    };
-
-    // 시계열 링 버퍼
-    this.history.push({
-      timestamp,
-      hipY: hipCenterY,
-      lwY: lw?.y || 0,
-      rwY: rw?.y || 0,
-      energy: this.instantEnergy
-    });
-    if (this.history.length > this.maxHistory) {
+    // 리듬 분석용 최근 2초 기록
+    this.history.push({ timestamp, coreY, lwY: lw?.y || 0, rwY: rw?.y || 0 });
+    while (this.history.length && timestamp - this.history[0].timestamp > JUDGE_CONFIG.rhythmHistoryMs) {
       this.history.shift();
     }
 
-    // 에너지 지수 평활 (상승 즉시 반영, 하강 부드러운 감쇄)
+    // 에너지 지수 평활 (상승 즉시 반영, 하강 부드러운 감쇄) - 프레임 간격 보정
     if (this.instantEnergy > this.smoothEnergy) {
-      this.smoothEnergy = this.smoothEnergy * 0.15 + this.instantEnergy * 0.85;
+      const a = Math.pow(0.15, f);
+      this.smoothEnergy = this.smoothEnergy * a + this.instantEnergy * (1 - a);
     } else {
-      this.smoothEnergy = this.smoothEnergy * 0.90 + this.instantEnergy * 0.10;
+      const a = Math.pow(0.90, f);
+      this.smoothEnergy = this.smoothEnergy * a + this.instantEnergy * (1 - a);
     }
 
-    // 움직임 판정 (노이즈 데드밴드 통과 후 유효 움직임 여부)
+    // 움직임 판정
     this.isMoving = this.smoothEnergy >= 0.45 || this.instantEnergy >= 0.55;
 
-    // 사지 가동 범위 (Dynamic Range)
-    // [핵심] 가만히 서 있는 정적 자세(Static Pose) 및 사진 제외!
-    // 실제로 사지가 상대적으로 활발히 뻗고 움직이는 동작 중에만 인정
+    // 사지 가동 범위: 정적 자세/사진 제외, 실제로 사지가 움직이는 동작만 인정
     let armSpan = 0;
     if (lw && rw) {
       armSpan = Math.hypot((lw.x - rw.x) * aspectRatio / scale, (lw.y - rw.y) / scale);
@@ -230,13 +380,13 @@ class PersonTrack {
       (this.instantEnergy >= 1.6 && relativeLimbMotion >= 0.04)
     );
 
-    // 리듬 및 비트 주기성 판정 (움직임 게이팅 적용)
+    // 리듬 및 비트 주기성
     const rhythm = this.evaluateRhythm();
     this.isRhythmic = rhythm.isRhythmic;
     this.bpm = rhythm.bpm;
     this.periodicity = rhythm.regularity;
 
-    // 춤 상태 유지 래치: 실제 댄스 동작일 때만 활성화
+    // 춤 상태 유지 래치 (1.33초) 및 지속 누적치
     const isDanceMotion = this.isMoving && (
       this.instantEnergy >= 0.85 ||
       this.smoothEnergy >= 0.70 ||
@@ -245,90 +395,108 @@ class PersonTrack {
     );
 
     if (isDanceMotion) {
-      this.danceHoldFrames = 40;
-      this.sustainedDanceFrames = Math.min(120, this.sustainedDanceFrames + 1.5);
-    } else if (this.danceHoldFrames > 0) {
-      this.danceHoldFrames--;
-      this.sustainedDanceFrames = Math.max(0, this.sustainedDanceFrames - 0.7);
+      this.danceHoldUntil = timestamp + 40 * REF_MS;
+      this.sustainedLevel = Math.min(120, this.sustainedLevel + 1.5 * f);
+    } else if (timestamp < this.danceHoldUntil) {
+      this.sustainedLevel = Math.max(0, this.sustainedLevel - 0.7 * f);
     } else {
-      this.sustainedDanceFrames = Math.max(0, this.sustainedDanceFrames - 2.0);
+      this.sustainedLevel = Math.max(0, this.sustainedLevel - 2.0 * f);
     }
+    this.isSustained = this.sustainedLevel >= 30;
+    const holding = timestamp < this.danceHoldUntil;
 
-    this.isSustained = this.sustainedDanceFrames >= 30;
-
-    // 댄스 점수 산출 (3-Tier 구조: 정지 0~25점 / 단순동작 26~49점 / 댄스 50~100점)
+    // 댄스 점수 (정지 0~25 / 단순동작 26~49 / 댄스 50~100)
     let score = 0;
     if (this.isMoving) {
-      score += 15; // 유효 움직임 기본 점수
+      score += 15;
       score += Math.min(45, (this.smoothEnergy / 1.8) * 45);
       if (this.isDynamic) score += 15;
       if (this.isRhythmic) score += 15;
       if (this.isSustained) score += 10;
     } else {
-      // 정지 상태: 0~15점 미만으로 즉시 감쇄
       score = Math.min(15, this.smoothEnergy * 25);
     }
 
     this.danceScore = Math.min(100, Math.round(score));
-    this.isDancing = this.isBodyDetected && (
-      (this.danceHoldFrames > 0 && this.danceScore >= 50 && this.isMoving) ||
-      (this.danceScore >= 55 && (this.isRhythmic || (this.isDynamic && this.isSustained)))
-    );
+    this.isDancing = (holding && this.danceScore >= 50 && this.isMoving) ||
+      (this.danceScore >= 55 && (this.isRhythmic || (this.isDynamic && this.isSustained)));
   }
 
   evaluateRhythm() {
-    // 움직임이 없거나 에너지가 미흡한 정지 상태에서는 리듬 분석 즉시 차단 (가짜 비트 방지)
-    if (!this.isMoving || this.smoothEnergy < 0.40 || this.history.length < 24) {
-      return { isRhythmic: false, bpm: null, regularity: 0 };
+    const none = { isRhythmic: false, bpm: null, regularity: 0 };
+    const h = this.history;
+    // 정지 상태/기록 부족 시 리듬 분석 차단 (가짜 비트 방지)
+    if (!this.isMoving || this.smoothEnergy < 0.40 || h.length < 12 ||
+        h[h.length - 1].timestamp - h[0].timestamp < 780) {
+      return none;
     }
 
     const scale = this.torsoHeight || 0.2;
-    const signal = this.history.map(h => (h.hipY + (h.lwY + h.rwY) * 0.35) / scale);
+    const signal = h.map(s => (s.coreY + (s.lwY + s.rwY) * 0.35) / scale);
     const mean = signal.reduce((a, b) => a + b, 0) / signal.length;
     const centered = signal.map(v => v - mean);
 
-    // 진폭(Peak-to-Peak) 검사: 미세 숨쉬기/손떨림 노이즈 파형 차단
-    const maxVal = Math.max(...centered);
-    const minVal = Math.min(...centered);
-    if ((maxVal - minVal) < 0.07) {
-      return { isRhythmic: false, bpm: null, regularity: 0 };
-    }
+    // 진폭(Peak-to-Peak) 검사: 숨쉬기/손떨림 노이즈 차단
+    if (Math.max(...centered) - Math.min(...centered) < 0.07) return none;
 
+    // 피크 검출: 앞뒤 2개 샘플 및 ±70ms 이내의 모든 샘플보다 커야 함 (fps 무관)
     const peaks = [];
-    const minThreshold = 0.035;
-
     for (let i = 2; i < centered.length - 2; i++) {
-      if (centered[i] > centered[i - 1] && centered[i] > centered[i - 2] &&
-          centered[i] > centered[i + 1] && centered[i] > centered[i + 2] &&
-          centered[i] > minThreshold) {
-        peaks.push(i);
+      if (centered[i] <= 0.035) continue;
+      let isPeak = true;
+      for (let j = 0; j < centered.length && isPeak; j++) {
+        if (j === i) continue;
+        const near = Math.abs(j - i) <= 2 || Math.abs(h[j].timestamp - h[i].timestamp) <= 70;
+        if (near && centered[j] >= centered[i]) isPeak = false;
       }
+      if (isPeak) peaks.push(h[i].timestamp);
     }
-
-    if (peaks.length < 3) {
-      return { isRhythmic: false, bpm: null, regularity: 0 };
-    }
+    if (peaks.length < 3) return none;
 
     const intervals = [];
-    for (let i = 1; i < peaks.length; i++) {
-      intervals.push(peaks[i] - peaks[i - 1]);
-    }
+    for (let i = 1; i < peaks.length; i++) intervals.push(peaks[i] - peaks[i - 1]);
+    const avg = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+    const std = Math.sqrt(intervals.reduce((a, v) => a + (v - avg) ** 2, 0) / intervals.length);
 
-    const avgInterval = intervals.reduce((a, b) => a + b, 0) / intervals.length;
-    const variance = intervals.reduce((acc, v) => acc + Math.pow(v - avgInterval, 2), 0) / intervals.length;
-    const stdDev = Math.sqrt(variance);
+    // 피크 간격 233~1200ms (기존 30fps 기준 7~36프레임)
+    const isIntervalValid = avg >= 7 * REF_MS && avg <= 36 * REF_MS;
+    const regularity = Math.max(0, 1 - std / (avg || 1));
 
-    const isIntervalValid = avgInterval >= 7 && avgInterval <= 36;
-    const regularity = Math.max(0, 1 - (stdDev / (avgInterval || 1)));
+    let bpm = avg > 0 ? Math.round(60000 / avg) : null;
+    if (bpm != null && (bpm < 50 || bpm > 240)) bpm = null;
 
-    let bpm = null;
-    if (avgInterval > 0) {
-      bpm = Math.round((30 / avgInterval) * 60);
-      if (bpm < 50 || bpm > 240) bpm = null;
-    }
-
-    const isRhythmic = isIntervalValid && regularity >= 0.50 && peaks.length >= 3;
+    const isRhythmic = isIntervalValid && regularity >= 0.50;
     return { isRhythmic, bpm: isRhythmic ? bpm : null, regularity: isIntervalValid ? regularity : 0 };
+  }
+
+  /** 이번 프레임 결과를 사람별 3초 윈도우에 기록하고 판정 갱신 */
+  recordWindow(timestamp) {
+    const body = this.isBodyDetected;
+    this.window.push({
+      t: timestamp,
+      body,
+      mode: this.bodyMode,
+      moving: body && this.isMoving,
+      rhythm: body && this.isRhythmic,
+      dynamic: body && this.isDynamic,
+      sustained: body && this.isSustained,
+      score: body ? this.danceScore : 0,
+      energy: body ? this.smoothEnergy : 0,
+      periodicity: this.periodicity || 0,
+      armSpan: this.armSpan || 0,
+      independence: this.limbIndependence || 0
+    });
+    while (this.window.length && timestamp - this.window[0].t > JUDGE_CONFIG.windowMs) this.window.shift();
+
+    // 연속 움직임 지속 시간 (0.7초 미만의 짧은 끊김은 허용)
+    if (body && this.isMoving) {
+      if (this.motionStreakStart == null) this.motionStreakStart = timestamp;
+      this.lastMovingTs = timestamp;
+    } else if (this.lastMovingTs == null || timestamp - this.lastMovingTs > 700) {
+      this.motionStreakStart = null;
+    }
+    const streakSec = this.motionStreakStart == null ? 0 : (timestamp - this.motionStreakStart) / 1000;
+    this.windowMetrics = evaluateWindow(this.window, streakSec);
   }
 }
 
@@ -345,27 +513,14 @@ export class PoseEngine {
     this.tracks = new Map();
     this.nextTrackId = 1;
 
-    // [핵심] 최근 3초(3000ms) 롤링 윈도우 기록 버퍼
-    this.windowDurationMs = 3000;
-    this.rollingWindow = []; // { timestamp, body, moving, rhythm, dynamic, sustained, score, energy, isDancing }
+    // 대표 인물의 3초 윈도우 판정 결과 (춤추는 사람이 있으면 그 사람)
+    this.windowMetrics = emptyWindowMetrics();
 
-    // 3초 롤링 윈도우 평균 메트릭
-    this.windowMetrics = {
-      is_dancing: false,
-      verdict_text: "인물 감지 대기 중",
-      avg_score: 0,
-      avg_energy: 0,
-      active_count: 0, // 평균 충족 항목 수 (0~5)
-      rates: {
-        body: 0,     // 0 ~ 100%
-        moving: 0,   // 0 ~ 100%
-        rhythm: 0,   // 0 ~ 100%
-        dynamic: 0,  // 0 ~ 100%
-        sustained: 0 // 0 ~ 100%
-      }
-    };
+    // 사건 확정 대기 (춤 판정이 JUDGE_CONFIG.confirmMs 이상 유지되어야 확정)
+    this.dancingSince = null;
+    this.lastDancingTs = null;
 
-    // 순간 체크리스트 상태
+    // 순간 체크리스트 상태 (화면에 보이는 사람 중 한 명이라도 충족)
     this.checklist = {
       is_body_detected: false,
       is_moving: false,
@@ -374,7 +529,7 @@ export class PoseEngine {
       is_sustained: false
     };
 
-    // 실시간 종합 메트릭
+    // 실시간 종합 메트릭 (대표 인물 기준)
     this.metrics = {
       dance_score: 0,
       energy_level: 0,
@@ -447,73 +602,44 @@ export class PoseEngine {
 
   /**
    * [핵심] 한 사람이 여러 명으로 중복 인식되거나 멈춘 사진에서 여러 곳에 허위 리그가 뜨는 현상 필터링 (NMS)
-   * 1. 코어(어깨+골반) 가시성이 미흡한 저품질 유령 리그 사전 제거
-   * 2. 신뢰도(가시성) 높은 순으로 정렬하여 최상의 리그 1개만 우선 보존
-   * 3. 동일 인체 중심점/목/골반 반경 0.22 이내 중복 리그 완벽 병합 제거
+   * 1. 전신(어깨+골반) 또는 상반신(어깨+팔) 가시성이 미흡한 저품질 리그 사전 제거
+   * 2. 전신 리그 우선, 그다음 가시성 높은 순으로 정렬해 가장 온전한 리그를 우선 보존
+   * 3. 목(어깨 중심) 0.18 이내, 또는 둘 다 전신이면 중심점 0.22/골반 0.18 이내 리그는 동일인으로 병합
    */
   filterDuplicatePoses(allPoses, aspectRatio = 1.0) {
     if (!allPoses || allPoses.length === 0) return [];
 
-    // 1. 유효하지 않은 저품질/배경 허위 리그 사전 필터링
-    const validPoses = allPoses.filter(pose => {
-      const ls = pose[11], rs = pose[12], lh = pose[23], rh = pose[24];
-      if (!ls || !rs || !lh || !rh) return false;
-      const shoulderVis = ((ls.visibility || 0) + (rs.visibility || 0)) / 2;
-      const hipVis = ((lh.visibility || 0) + (rh.visibility || 0)) / 2;
-      const torsoH = Math.abs(((lh.y + rh.y)/2) - ((ls.y + rs.y)/2));
-      // 코어 가시성 미달 또는 비정상적 신체 비율(토막 인식) 제거
-      return shoulderVis >= 0.48 && hipVis >= 0.38 && torsoH >= 0.08;
-    });
-
-    if (validPoses.length <= 1) return validPoses;
-
-    // 2. 가시성(신뢰도) 높은 순으로 정렬 (가장 선명하고 온전한 1개 리그 채택)
-    validPoses.sort((a, b) => {
-      const visA = ((a[11]?.visibility || 0) + (a[12]?.visibility || 0) + (a[23]?.visibility || 0) + (a[24]?.visibility || 0)) / 4;
-      const visB = ((b[11]?.visibility || 0) + (b[12]?.visibility || 0) + (b[23]?.visibility || 0) + (b[24]?.visibility || 0)) / 4;
-      return visB - visA;
-    });
-
-    const filtered = [];
-    const duplicateThreshold = 0.22; // NMS 중심점 반경 강화
-
-    for (const pose of validPoses) {
-      const ls = pose[11], rs = pose[12], lh = pose[23], rh = pose[24];
-      const neckX = (ls.x + rs.x) / 2;
-      const neckY = (ls.y + rs.y) / 2;
-      const hipX = (lh.x + rh.x) / 2;
-      const hipY = (lh.y + rh.y) / 2;
-      const cx = (neckX + hipX) / 2;
-      const cy = (neckY + hipY) / 2;
-
-      // 이미 채택된 고품질 포즈들과 비교
-      let isDuplicate = false;
-      for (const accepted of filtered) {
-        const a_ls = accepted[11], a_rs = accepted[12], a_lh = accepted[23], a_rh = accepted[24];
-        const a_neckX = (a_ls.x + a_rs.x) / 2;
-        const a_neckY = (a_ls.y + a_rs.y) / 2;
-        const a_hipX = (a_lh.x + a_rh.x) / 2;
-        const a_hipY = (a_lh.y + a_rh.y) / 2;
-        const a_cx = (a_neckX + a_hipX) / 2;
-        const a_cy = (a_neckY + a_hipY) / 2;
-
-        const dist = Math.hypot((cx - a_cx) * aspectRatio, cy - a_cy);
-        const neckDist = Math.hypot((neckX - a_neckX) * aspectRatio, neckY - a_neckY);
-        const hipDist = Math.hypot((hipX - a_hipX) * aspectRatio, hipY - a_hipY);
-
-        // 중심점 거리 0.22 미만, 목 거리 0.18 미만, 또는 골반 거리 0.18 미만이면 동일인 리그로 간주
-        if (dist < duplicateThreshold || neckDist < 0.18 || hipDist < 0.18) {
-          isDuplicate = true;
-          break;
-        }
-      }
-
-      if (!isDuplicate) {
-        filtered.push(pose);
-      }
+    const candidates = [];
+    for (const pose of allPoses) {
+      const g = poseGeometry(pose, aspectRatio);
+      if (!g) continue;
+      const full = g.shoulderVis >= 0.48 && g.hipVis >= 0.38 && g.torsoH >= 0.08;
+      const upper = g.shoulderVis >= 0.5 && g.armVis >= 0.5 && g.shoulderWidth >= 0.04;
+      if (!full && !upper) continue;
+      candidates.push({
+        pose, full, g,
+        quality: full ? (g.shoulderVis + g.hipVis) / 2 + 1 : g.shoulderVis
+      });
     }
+    if (candidates.length <= 1) return candidates.map(c => c.pose);
 
-    return filtered;
+    candidates.sort((a, b) => b.quality - a.quality);
+
+    const accepted = [];
+    for (const c of candidates) {
+      const isDuplicate = accepted.some(a => {
+        const neckDist = Math.hypot((c.g.neckX - a.g.neckX) * aspectRatio, c.g.neckY - a.g.neckY);
+        if (neckDist < 0.18) return true;
+        if (!(c.full && a.full)) return false;
+        const cx = (c.g.neckX + c.g.hipX) / 2, cy = (c.g.neckY + c.g.hipY) / 2;
+        const ax = (a.g.neckX + a.g.hipX) / 2, ay = (a.g.neckY + a.g.hipY) / 2;
+        const dist = Math.hypot((cx - ax) * aspectRatio, cy - ay);
+        const hipDist = Math.hypot((c.g.hipX - a.g.hipX) * aspectRatio, c.g.hipY - a.g.hipY);
+        return dist < 0.22 || hipDist < 0.18;
+      });
+      if (!isDuplicate) accepted.push(c);
+    }
+    return accepted.map(c => c.pose);
   }
 
   /**
@@ -558,12 +684,11 @@ export class PoseEngine {
     // 1. 중복 인식 포즈 제거 (1인 다중 인식 차단)
     const rawPoses = results?.landmarks || [];
     const distinctPoses = this.filterDuplicatePoses(rawPoses, aspectRatio);
-    this.metrics.person_count = distinctPoses.length;
 
     // 2. 인원별 독립 트래킹 및 순간 평가
     const instantEval = this.updateMultiPersonTracking(distinctPoses, safeTimestamp, aspectRatio);
 
-    // 3. [핵심] 최근 3초 롤링 윈도우 기록 및 평균 계산
+    // 3. [핵심] 대표 인물의 3초 판정 정리 + 사건 확정 판단
     this.update3SecondRollingWindow(safeTimestamp, instantEval);
 
     return {
@@ -583,236 +708,139 @@ export class PoseEngine {
   }
 
   /**
-   * [핵심] 최근 3초 롤링 윈도우 평균 계산 및 화면 판정 결정
+   * [핵심] 대표 인물의 3초 판정 결과를 화면/사건용으로 정리 + 사건 확정(confirmed) 판단
+   * 판정 자체는 사람별 윈도우(PersonTrack.recordWindow)에서 이미 끝난 상태
    */
-  update3SecondRollingWindow(timestamp, instantEval) {
-    // 현재 프레임 상태 버퍼에 추가
-    this.rollingWindow.push({
-      timestamp,
-      body: this.checklist.is_body_detected,
-      moving: this.checklist.is_moving,
-      rhythm: this.checklist.is_rhythmic,
-      dynamic: this.checklist.is_dynamic,
-      sustained: this.checklist.is_sustained,
-      score: this.metrics.dance_score,
-      energy: this.metrics.energy_level,
-      periodicity: this.metrics.periodicity_score || 0,
-      armSpan: this.metrics.arm_span_ratio || 0,
-      independence: this.metrics.limb_independence || 0,
-      isDancing: instantEval.isDancing
-    });
-
-    // 연속 움직임 지속 시간 (0.7초 미만의 짧은 끊김은 허용)
-    if (this.checklist.is_moving) {
-      if (this.motionStreakStart == null) this.motionStreakStart = timestamp;
-      this.lastMovingTs = timestamp;
-    } else if (this.lastMovingTs == null || timestamp - this.lastMovingTs > 700) {
-      this.motionStreakStart = null;
-    }
-    const streakSec = this.motionStreakStart == null ? 0 : (timestamp - this.motionStreakStart) / 1000;
-
-    // 3초(3000ms) 이전 과거 데이터 제거
-    const cutoff = timestamp - this.windowDurationMs;
-    while (this.rollingWindow.length > 0 && this.rollingWindow[0].timestamp < cutoff) {
-      this.rollingWindow.shift();
+  update3SecondRollingWindow(timestamp, evalResult) {
+    const primary = evalResult && evalResult.primary;
+    let wm;
+    if (!primary) {
+      wm = emptyWindowMetrics();
+    } else {
+      wm = { ...primary.windowMetrics };
+      const n = evalResult.dancingCount || 0;
+      if (wm.is_dancing && n >= 2) wm.verdict_text = `👥 ${n}명 동시 댄스 중! 🔥`;
     }
 
-    const total = this.rollingWindow.length;
-    if (total === 0) {
-      this.windowMetrics = {
-        is_dancing: false,
-        verdict_text: "인물 감지 대기 중",
-        avg_score: 0,
-        avg_energy: 0,
-        active_count: 0,
-        rates: { body: 0, moving: 0, rhythm: 0, dynamic: 0, sustained: 0 },
-        evidence: { periodicity: 0, arm_span_ratio: 0, limb_independence: 0, motion_streak_sec: 0 }
-      };
-      return;
+    // 사건 확정: 춤 판정이 confirmMs 이상 유지 (confirmGapMs 미만 끊김 허용)
+    if (wm.is_dancing) {
+      if (this.dancingSince == null) this.dancingSince = timestamp;
+      this.lastDancingTs = timestamp;
+    } else if (this.lastDancingTs == null || timestamp - this.lastDancingTs > JUDGE_CONFIG.confirmGapMs) {
+      this.dancingSince = null;
     }
-
-    // 3초간 각 항목별 충족 비율(%) 계산
-    const bodyCount = this.rollingWindow.filter(w => w.body).length;
-    const movingCount = this.rollingWindow.filter(w => w.moving).length;
-    const rhythmCount = this.rollingWindow.filter(w => w.rhythm).length;
-    const dynamicCount = this.rollingWindow.filter(w => w.dynamic).length;
-    const sustainedCount = this.rollingWindow.filter(w => w.sustained).length;
-
-    const rates = {
-      body: Math.round((bodyCount / total) * 100),
-      moving: Math.round((movingCount / total) * 100),
-      rhythm: Math.round((rhythmCount / total) * 100),
-      dynamic: Math.round((dynamicCount / total) * 100),
-      sustained: Math.round((sustainedCount / total) * 100)
-    };
-
-    // 3초 평균 점수 및 평균 에너지
-    const avgScore = Math.round(
-      this.rollingWindow.reduce((acc, w) => acc + w.score, 0) / total
-    );
-    const avgEnergy = parseFloat(
-      (this.rollingWindow.reduce((acc, w) => acc + w.energy, 0) / total).toFixed(2)
-    );
-
-    // 3초 평균 기준 충족 항목 수 (충족률 45~50% 이상인 항목 수)
-    let activeCount = 0;
-    if (rates.body >= 50) activeCount++;
-    if (rates.moving >= 50) activeCount++;
-    if (rates.rhythm >= 40) activeCount++;
-    if (rates.dynamic >= 40) activeCount++;
-    if (rates.sustained >= 45) activeCount++;
-
-    // 3초 평균 기준 종합 춤 여부 판정
-    // [핵심] 가만히 서 있는 사람의 오인식 차단:
-    // 1. 유효 움직임 비율 50% 이상 유지
-    // 2. 3초 평균 에너지 0.65 이상
-    // 3. 3초 평균 댄스 점수 52 이상
-    // 4. 리듬/동적 가동/지속성 중 명확한 댄스 시그널 동반
-    const hasDanceSignal = rates.rhythm >= 35 || rates.dynamic >= 35 || rates.sustained >= 40;
-    const isDancingWindow = rates.body >= 45 &&
-      rates.moving >= 50 &&
-      avgEnergy >= 0.65 &&
-      avgScore >= 52 &&
-      hasDanceSignal;
-
-    let verdictText = "🧍 정지 상태 (Idle)";
-    if (rates.body < 40) {
-      verdictText = "전신 인식 필요 (뒤로 물러서주세요)";
-    } else if (isDancingWindow) {
-      if (this.metrics.dancing_person_count >= 2) {
-        verdictText = `👥 ${this.metrics.dancing_person_count}명 동시 댄스 중! 🔥`;
-      } else {
-        verdictText = `🔥 춤 감지 중! (Dancing)`;
-      }
-    } else if (rates.moving >= 30 || avgEnergy >= 0.40) {
-      verdictText = "🚶 단순 행동/움직임 중";
-    }
-
-    // 증거 리포트용 실측 지표 (움직임이 있는 프레임 기준)
-    const movingFrames = this.rollingWindow.filter(w => w.body && w.moving);
-    const mean = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
-    const percentile = (arr, q) => {
-      if (!arr.length) return 0;
-      const sorted = [...arr].sort((a, b) => a - b);
-      return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
-    };
-    const evidence = {
-      periodicity: parseFloat(mean(movingFrames.map(w => w.periodicity)).toFixed(2)),
-      arm_span_ratio: parseFloat(percentile(movingFrames.map(w => w.armSpan), 0.9).toFixed(2)),
-      limb_independence: parseFloat(mean(movingFrames.map(w => w.independence)).toFixed(2)),
-      motion_streak_sec: parseFloat(streakSec.toFixed(1))
-    };
-
-    this.windowMetrics = {
-      is_dancing: isDancingWindow,
-      verdict_text: verdictText,
-      avg_score: avgScore,
-      avg_energy: avgEnergy,
-      active_count: activeCount,
-      rates,
-      evidence
-    };
+    const heldMs = this.dancingSince == null ? 0 : timestamp - this.dancingSince;
+    wm.dancing_hold_sec = Math.round(heldMs / 100) / 10;
+    wm.confirmed = wm.is_dancing && heldMs >= JUDGE_CONFIG.confirmMs;
+    wm.person_id = primary ? primary.id : null;
+    wm.person_count = evalResult ? evalResult.visibleCount || 0 : 0;
+    wm.dancing_person_count = evalResult ? evalResult.dancingCount || 0 : 0;
+    this.windowMetrics = wm;
   }
 
   /**
-   * 다인원 트래킹 매칭 및 프레임 순간 평가
+   * 다인원 트래킹 매칭 + 사람별 프레임 평가/3초 판정 + 대표 인물 선정
    */
   updateMultiPersonTracking(distinctPoses, timestamp, aspectRatio) {
-    if (!distinctPoses || distinctPoses.length === 0) {
-      this.resetEvaluationState();
-      return { isDancing: false, dancingCount: 0 };
-    }
-
-    const currentPosesData = distinctPoses.map((landmarks, index) => {
-      const head = this.getHeadPoint(landmarks);
+    const posesData = (distinctPoses || []).map((landmarks, index) => {
       const ls = landmarks[11], rs = landmarks[12];
-      const lh = landmarks[23], rh = landmarks[24];
-      const cx = ((ls?.x || 0.5) + (rs?.x || 0.5) + (lh?.x || 0.5) + (rh?.x || 0.5)) / 4;
-      const cy = ((ls?.y || 0.5) + (rs?.y || 0.5) + (lh?.y || 0.5) + (rh?.y || 0.5)) / 4;
-      return { index, landmarks, head, cx, cy, matchedTrack: null };
+      return {
+        index, landmarks,
+        head: this.getHeadPoint(landmarks),
+        nx: ((ls?.x ?? 0.5) + (rs?.x ?? 0.5)) / 2,
+        ny: ((ls?.y ?? 0.5) + (rs?.y ?? 0.5)) / 2,
+        matchedTrack: null
+      };
     });
 
-    const activeTracks = Array.from(this.tracks.values());
-    const matchedTrackIds = new Set();
-
-    for (const poseData of currentPosesData) {
-      let closestTrack = null;
-      let minDistance = 0.14; // 엄격한 중심점 매칭 반경 (0.35 -> 0.14): 사진 내 다른 리그로의 점프 스왑 원천 차단
-
-      for (const track of activeTracks) {
-        if (matchedTrackIds.has(track.id)) continue;
-        if (!track.prevJoints) continue;
-
-        const prevX = track.prevJoints.cx ?? track.prevJoints.hipX;
-        const prevY = track.prevJoints.cy ?? track.prevJoints.hipY;
-        const dist = Math.hypot((poseData.cx - prevX) * aspectRatio, poseData.cy - prevY);
-        if (dist < minDistance) {
-          minDistance = dist;
-          closestTrack = track;
+    // 1. 이전 프레임 인물과 매칭 (어깨 중심 기준, 프레임 간격이 길면 반경 확대)
+    const matched = new Set();
+    for (const pd of posesData) {
+      let best = null;
+      let bestDist = Infinity;
+      for (const track of this.tracks.values()) {
+        if (matched.has(track.id) || !track.prevJoints) continue;
+        const f = Math.min(2.5, Math.max(1, (timestamp - track.lastSeen) / REF_MS));
+        const dist = Math.hypot((pd.nx - track.prevJoints.nx) * aspectRatio, pd.ny - track.prevJoints.ny);
+        if (dist < JUDGE_CONFIG.matchRadius * f && dist < bestDist) {
+          bestDist = dist;
+          best = track;
         }
       }
-
-      if (closestTrack) {
-        matchedTrackIds.add(closestTrack.id);
-        closestTrack.update(poseData.landmarks, timestamp, poseData.head, aspectRatio);
-        poseData.matchedTrack = closestTrack;
-      } else {
-        const newTrack = new PersonTrack(this.nextTrackId++);
-        newTrack.update(poseData.landmarks, timestamp, poseData.head, aspectRatio);
-        this.tracks.set(newTrack.id, newTrack);
-        matchedTrackIds.add(newTrack.id);
-        poseData.matchedTrack = newTrack;
+      if (!best) {
+        best = new PersonTrack(this.nextTrackId++);
+        this.tracks.set(best.id, best);
       }
+      matched.add(best.id);
+      best.update(pd.landmarks, timestamp, pd.head, aspectRatio);
+      best.recordWindow(timestamp);
+      pd.matchedTrack = best;
     }
 
-    const now = performance.now();
+    // 2. 사라진 인물 정리
     for (const [id, track] of this.tracks.entries()) {
-      if (!matchedTrackIds.has(id)) {
-        track.lostFrames++;
-        if (now - track.lastSeen > 1200 || track.lostFrames > 35) {
-          this.tracks.delete(id);
-        }
+      if (!matched.has(id) && timestamp - track.lastSeen > JUDGE_CONFIG.trackLostMs) {
+        this.tracks.delete(id);
       }
     }
 
-    const validTracks = currentPosesData
-      .map(p => p.matchedTrack)
-      .filter(t => t && t.isBodyDetected);
+    const visible = posesData.map(p => p.matchedTrack).filter(Boolean);
+    this.metrics.person_count = visible.length;
+    const bodyTracks = visible.filter(t => t.isBodyDetected);
 
-    if (validTracks.length === 0) {
+    // 순간 체크리스트 (화면 표시용)
+    this.checklist.is_body_detected = bodyTracks.length > 0;
+    this.checklist.is_moving = bodyTracks.some(t => t.isMoving);
+    this.checklist.is_rhythmic = bodyTracks.some(t => t.isRhythmic);
+    this.checklist.is_dynamic = bodyTracks.some(t => t.isDynamic);
+    this.checklist.is_sustained = bodyTracks.some(t => t.isSustained);
+
+    if (visible.length === 0) {
       this.resetEvaluationState();
-      return { isDancing: false, dancingCount: 0 };
+      return { primary: null, dancingCount: 0, visibleCount: 0, isDancing: false };
     }
 
-    validTracks.sort((a, b) => b.danceScore - a.danceScore);
-    const primary = validTracks[0];
+    // 3. 대표 인물: 춤 판정된 사람 중 3초 평균 점수가 가장 높은 사람, 없으면 전체 중 최고점
+    const dancing = visible.filter(t => t.windowMetrics.is_dancing);
+    const pool = dancing.length ? dancing : visible;
+    const primary = pool.reduce((a, b) => (b.windowMetrics.avg_score > a.windowMetrics.avg_score ? b : a));
 
-    const dancingTracks = validTracks.filter(t => t.isDancing);
-    const dancingCount = dancingTracks.length;
-    this.metrics.dancing_person_count = dancingCount;
-
+    this.metrics.dancing_person_count = dancing.length;
+    // 여러 명이 동시에 춤추면 순간 점수에 가산 (판정은 이미 사람별로 끝났으므로 표시용)
     let combinedScore = primary.danceScore;
-    if (dancingCount >= 2) {
-      const synergyBonus = Math.min(15, (dancingCount - 1) * 6);
-      combinedScore = Math.min(100, combinedScore + synergyBonus);
-    }
+    if (dancing.length >= 2) combinedScore = Math.min(100, combinedScore + Math.min(15, (dancing.length - 1) * 6));
 
-    // 순간 체크리스트
-    this.checklist.is_body_detected = true;
-    this.checklist.is_moving = validTracks.some(t => t.isMoving);
-    this.checklist.is_rhythmic = validTracks.some(t => t.isRhythmic);
-    this.checklist.is_dynamic = validTracks.some(t => t.isDynamic);
-    this.checklist.is_sustained = validTracks.some(t => t.isSustained);
-
-    this.metrics.energy_level = parseFloat(primary.smoothEnergy.toFixed(2));
-    this.metrics.bpm_estimate = primary.bpm || (dancingTracks.find(t => t.bpm)?.bpm) || null;
-    this.metrics.periodicity_score = parseFloat(primary.periodicity.toFixed(2));
-    this.metrics.arm_span_ratio = parseFloat(primary.armSpan.toFixed(2));
-    this.metrics.limb_independence = parseFloat(primary.limbIndependence.toFixed(2));
+    this.metrics.energy_level = round2(primary.smoothEnergy);
+    this.metrics.bpm_estimate = primary.bpm || (dancing.find(t => t.bpm)?.bpm) || null;
+    this.metrics.periodicity_score = round2(primary.periodicity);
+    this.metrics.arm_span_ratio = round2(primary.armSpan);
+    this.metrics.limb_independence = round2(primary.limbIndependence);
     this.metrics.dance_score = combinedScore;
 
-    const isDancing = dancingCount > 0 || (combinedScore >= 50 && this.checklist.is_moving);
-    return { isDancing, dancingCount };
+    return { primary, dancingCount: dancing.length, visibleCount: visible.length, isDancing: dancing.length > 0 };
+  }
+
+  /** 현장 보정용: 화면에 보이는 사람별 판정 상태 */
+  getDebugSnapshot() {
+    const out = [];
+    for (const t of this.tracks.values()) {
+      if (t.lastSeen !== this.lastTimestamp) continue;
+      const wm = t.windowMetrics;
+      out.push({
+        id: t.id,
+        mode: t.bodyMode,
+        is_dancing: wm.is_dancing,
+        coverage_sec: wm.coverage_sec,
+        avg_score: wm.avg_score,
+        avg_energy: wm.avg_energy,
+        rates: wm.rates,
+        checks: wm.checks.map(c => ({ key: c.key, value: c.value, th: c.th, passed: c.passed })),
+        instant: { energy: t.instantEnergy, smooth: round2(t.smoothEnergy), score: t.danceScore,
+                   moving: t.isMoving, rhythmic: t.isRhythmic, dynamic: t.isDynamic, sustained: t.isSustained,
+                   bpm: t.bpm }
+      });
+    }
+    return out;
   }
 
   /**
@@ -988,20 +1016,11 @@ export class PoseEngine {
 
   reset() {
     this.tracks.clear();
-    this.rollingWindow = [];
     this.nextTrackId = 1;
     this.lastTimestamp = -1;
     this.resetEvaluationState();
-    this.motionStreakStart = null;
-    this.lastMovingTs = null;
-    this.windowMetrics = {
-      is_dancing: false,
-      verdict_text: "인물 감지 대기 중",
-      avg_score: 0,
-      avg_energy: 0,
-      active_count: 0,
-      rates: { body: 0, moving: 0, rhythm: 0, dynamic: 0, sustained: 0 },
-      evidence: { periodicity: 0, arm_span_ratio: 0, limb_independence: 0, motion_streak_sec: 0 }
-    };
+    this.dancingSince = null;
+    this.lastDancingTs = null;
+    this.windowMetrics = emptyWindowMetrics();
   }
 }

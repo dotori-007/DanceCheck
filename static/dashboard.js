@@ -440,6 +440,15 @@ function openEvidenceModal(item) {
   } else if (VIDEO_STATUS_TEXT[item.video_status]) {
     reasons.unshift(`${VIDEO_STATUS_TEXT[item.video_status]} (완료되면 자동으로 표시됩니다)`);
   }
+  const m = item.metrics || {};
+  if (m.body_mode) {
+    const who = m.person_count > 1
+      ? `화면 속 ${m.person_count}명 중 ${m.dancing_person_count || 1}명 춤 (사람별 판정)`
+      : "1명 (사람별 판정)";
+    const how = m.body_mode === "upper" ? "상반신 판정 (하체가 가려져 어깨·팔 기준, 점수 기준 상향)" : "전신 판정";
+    const held = m.dancing_hold_sec ? ` · 춤 판정 ${Number(m.dancing_hold_sec).toFixed(1)}초 유지 후 확정` : "";
+    reasons.unshift(`판정 대상: ${who} · ${how}${held}`);
+  }
   if (item.evidence_overlay) {
     reasons.unshift(item.evidence_layout === "side_by_side"
       ? "증거 영상 구성: 왼쪽 = 촬영 영상 + 본 트래킹 / 오른쪽 = 판정 근거 + 최근 10초 지표 변화 그래프"

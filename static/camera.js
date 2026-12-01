@@ -34,6 +34,7 @@ const btnSaveConfig = document.getElementById("btnSaveConfig");
 
 // 카메라 설정 및 상태
 const urlParams = new URLSearchParams(window.location.search);
+const debugMode = urlParams.get("debug") === "1";
 let camId = urlParams.get("cam") || localStorage.getItem("dw_cam_id") || `CAM-${Math.floor(10 + Math.random() * 90)}`;
 let camName = urlParams.get("name") || localStorage.getItem("dw_cam_name") || "홀 중앙";
 let facingMode = "environment"; // 음식점 관제는 후면 카메라가 기본
@@ -601,7 +602,12 @@ async function triggerIncidentReport(metrics, windowMetrics) {
       limb_independence: windowMetrics.evidence?.limb_independence ?? 0,
       motion_streak_sec: windowMetrics.evidence?.motion_streak_sec ?? 0,
       analysis_window_sec: 3.0,
-      person_count: metrics.person_count || 1
+      person_count: metrics.person_count || 1,
+      // 판정 대상 인물과 판정 방식 (full: 전신 / upper: 하체가 가려져 상반신으로 판정)
+      body_mode: windowMetrics.body_mode || "full",
+      person_id: windowMetrics.person_id ?? null,
+      dancing_person_count: windowMetrics.dancing_person_count || 1,
+      dancing_hold_sec: windowMetrics.dancing_hold_sec ?? null
     },
     evidence: evidence.map(({ ratio, ...e }) => e),
     passed_count: evidence.filter(e => e.passed).length,
@@ -632,27 +638,48 @@ async function triggerIncidentReport(metrics, windowMetrics) {
   scheduleLaneStop(lane, detectedAt + POST_ROLL_MS);
 }
 
-// 판정 근거 기준값 (README "춤 판정의 5대 객관적 근거" 표와 동일)
-// th: 판정 기준값 (그래프에서 기준선 = 값 / th = 1.0)
-const EVIDENCE_CRITERIA = [
-  { key: "energy", label: "운동 에너지 지표", short: "운동 에너지", threshold: "50점 이상", th: 50,
-    value: wm => wm.avg_score, display: v => `${Math.round(v)}점` },
-  { key: "periodicity", label: "리듬 주기성", short: "리듬 주기성", threshold: "50% 이상", th: 0.5,
-    value: wm => wm.evidence?.periodicity ?? 0, display: v => `${Math.round(v * 100)}%` },
-  { key: "arm_span", label: "사지 가동 범위", short: "사지 가동 범위", threshold: "몸통의 1.25배", th: 1.25,
-    value: wm => wm.evidence?.arm_span_ratio ?? 0, display: v => `${v.toFixed(2)}배` },
-  { key: "sustained", label: "시간적 지속성", short: "동작 지속 시간", threshold: "3.0초 연속", th: 3.0,
-    value: wm => wm.evidence?.motion_streak_sec ?? 0, display: v => `${v.toFixed(1)}초` },
-  { key: "anti_shake", label: "카메라 흔들림 면역 (사지 독립 가동율)", short: "사지 독립성 (흔들림 면역)",
-    threshold: "50% 이상", th: 0.5,
-    value: wm => wm.evidence?.limb_independence ?? 0, display: v => `${Math.round(v * 100)}%` }
-];
+// 판정 근거: 엔진(poseEngine.js)이 실제 판정에 쓴 조건(checks)을 그대로 표시
+// → 춤으로 판정된 사건은 근거 5개가 모두 충족(✓)으로 기록된다
+const SIGNAL_NAMES = { rhythm: "리듬", dynamic: "동적 동작", sustained: "지속" };
+const EVIDENCE_LABELS = {
+  body: { label: "신체 인식률 (최근 3초)", short: "신체 인식률",
+          display: v => `${Math.round(v)}%`, threshold: c => `${c.th}% 이상` },
+  moving: { label: "움직임 비율 (최근 3초)", short: "움직임 비율",
+            display: v => `${Math.round(v)}%`, threshold: c => `${c.th}% 이상` },
+  energy: { label: "평균 운동 에너지 (최근 3초)", short: "평균 운동 에너지",
+            display: v => Number(v).toFixed(2), threshold: c => `${c.th} 이상` },
+  score: { label: "평균 댄스 점수 (최근 3초)", short: "평균 댄스 점수",
+           display: v => `${Math.round(v)}점`, threshold: c => `${c.th}점 이상` },
+  signal: { label: "댄스 신호 (리듬·동적 동작·지속 중 하나)", short: "댄스 신호",
+            display: (v, c) => {
+              const d = c.detail || {};
+              const best = d.best || "rhythm";
+              return `${SIGNAL_NAMES[best] || best} ${d[best] ?? 0}%`;
+            },
+            threshold: c => {
+              const d = c.detail || {};
+              return d.th_sustained != null
+                ? `리듬·동적 ${d.th_rhythm}%/지속 ${d.th_sustained}%`
+                : `리듬·동적 ${d.th_rhythm ?? 35}%`;
+            } }
+};
 
 function buildEvidence(windowMetrics) {
-  return EVIDENCE_CRITERIA.map(c => {
-    const v = Number(c.value(windowMetrics)) || 0;
-    return { key: c.key, label: c.label, short: c.short, value: v, display: c.display(v),
-             threshold: c.threshold, passed: v >= c.th, ratio: v / c.th };
+  const checks = Array.isArray(windowMetrics.checks) ? windowMetrics.checks : [];
+  const upper = windowMetrics.body_mode === "upper";
+  return checks.map(c => {
+    const L = EVIDENCE_LABELS[c.key] || { label: c.key, short: c.key, display: v => String(v), threshold: x => String(x.th) };
+    const v = Number(c.value) || 0;
+    return {
+      key: c.key,
+      label: L.label + (c.key === "body" && upper ? " · 상반신 판정" : ""),
+      short: L.short + (c.key === "body" && upper ? " (상반신)" : ""),
+      value: v,
+      display: L.display(v, c),
+      threshold: L.threshold(c),
+      passed: !!c.passed,
+      ratio: c.th ? v / c.th : 0
+    };
   });
 }
 
@@ -700,14 +727,18 @@ async function loop() {
     fpsDisplay.textContent = Math.round(poseEngine.currentFps || 0);
 
     let statusStr = "idle";
+    if (debugMode) recordDebugSample(timestamp);
+
     if (wm.is_dancing) {
       statusStr = "dancing";
-      verdictBadge.textContent = "⚠️ 춤 동작 감지됨";
+      verdictBadge.textContent = wm.confirmed
+        ? (wm.dancing_person_count >= 2 ? `⚠️ 춤 동작 감지됨 (${wm.dancing_person_count}명)` : "⚠️ 춤 동작 감지됨")
+        : "⏳ 춤 동작 확인 중...";
       verdictBadge.style.color = "var(--danger)";
       meterFill.className = "meter-fill danger";
 
-      // 춤 감지 시 증거 패키징 및 전송
-      triggerIncidentReport(metrics, wm);
+      // 춤 판정이 1초 이상 유지되어 확정된 경우에만 증거 패키징 및 전송 (순간 동작 오탐 방지)
+      if (wm.confirmed) triggerIncidentReport(metrics, wm);
     } else {
       statusStr = score >= 26 ? "casual" : "idle";
       // 엔진의 판정 문구를 그대로 노출 (예: "전신 인식 필요 (뒤로 물러서주세요)")
@@ -762,8 +793,60 @@ btnSaveConfig.addEventListener("click", () => {
   if (ws) ws.close();
 });
 
+// 현장 보정 도구 (?debug=1): 사람별 판정 지표를 화면에 표시하고 최근 30초 기록을 JSON 으로 저장
+// 서버로 보내지 않고 휴대폰에만 저장된다 → 실제 춤/비춤 장면을 수집해 JUDGE_CONFIG 기준값 조정에 사용
+const DEBUG_KEEP_MS = 30000;
+const debugSamples = [];
+const DEBUG_KEY = { body: "인식", moving: "움직임", energy: "에너지", score: "점수", signal: "신호" };
+let debugLastT = 0;
+let debugBox = null;
+
+function setupDebugOverlay() {
+  debugBox = document.createElement("div");
+  debugBox.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:9999;max-width:min(96vw,520px);" +
+    "background:rgba(0,0,0,.78);color:#e2e8f0;font:11px/1.45 monospace;padding:8px 10px;border-radius:8px;white-space:pre;";
+  const text = document.createElement("div");
+  const btn = document.createElement("button");
+  btn.textContent = "최근 30초 지표 저장 (JSON)";
+  btn.style.cssText = "margin-top:6px;font:12px sans-serif;padding:4px 8px;";
+  btn.addEventListener("click", () => {
+    const label = prompt("이 구간의 실제 상황을 적어주세요 (예: 춤 / 걷기 / 손인사)", "") ?? "";
+    const blob = new Blob([JSON.stringify({ camera: camId, label, saved_at: new Date().toISOString(),
+                                            user_agent: navigator.userAgent, samples: debugSamples }, null, 1)],
+                          { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `dancecheck_${camId}_${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  });
+  debugBox.append(text, btn);
+  debugBox._text = text;
+  document.body.appendChild(debugBox);
+}
+
+function recordDebugSample(ts) {
+  if (ts - debugLastT < 200) return; // 5Hz
+  debugLastT = ts;
+  const persons = poseEngine.getDebugSnapshot();
+  const wm = poseEngine.windowMetrics;
+  debugSamples.push({ t: Date.now(), fps: poseEngine.currentFps, primary: wm.person_id, is_dancing: wm.is_dancing,
+                      confirmed: wm.confirmed, persons });
+  while (debugSamples.length && Date.now() - debugSamples[0].t > DEBUG_KEEP_MS) debugSamples.shift();
+  if (!debugBox) return;
+  const lines = [`fps ${poseEngine.currentFps}  대표 P${wm.person_id ?? "-"}  춤 ${wm.is_dancing ? "Y" : "n"}  확정 ${wm.confirmed ? "Y" : "n"} (${wm.dancing_hold_sec ?? 0}s)`];
+  for (const p of persons) {
+    const ck = p.checks.map(c => `${DEBUG_KEY[c.key] || c.key}${c.passed ? "✓" : "✗"}`).join(" ");
+    lines.push(`P${p.id} ${p.mode || "--"} ${p.coverage_sec.toFixed(1)}s  인식${p.rates.body} 움직${p.rates.moving} E${p.avg_energy} 점${p.avg_score}` +
+               ` 리${p.rates.rhythm} 동${p.rates.dynamic} 지${p.rates.sustained}  ${ck}`);
+  }
+  debugBox._text.textContent = lines.join("\n");
+}
+
 // 초기 기동
 async function init() {
+  if (debugMode) setupDebugOverlay();
   serverStatus.textContent = "AI 모델 로딩 중...";
   poseEngine = new PoseEngine();
   try {
@@ -787,7 +870,7 @@ async function init() {
 window.addEventListener("DOMContentLoaded", init);
 
 // 테스트용 훅 (?debug=1 일 때만): 사람이 없어도 사건 흐름/녹화 상태를 점검할 수 있음
-if (urlParams.get("debug") === "1") {
+if (debugMode) {
   window.__danceWatchDebug = {
     lanes: () => lanes.map(l => ({ id: l.id, state: l.rec && l.rec.state, startTime: l.startTime,
                                    stopAt: l.stopAt, incident: !!l.incident, composite: l.composite })),
@@ -795,6 +878,15 @@ if (urlParams.get("debug") === "1") {
     simulateIncident: () => {
       lastIncidentUploadTime = 0;
       const wm = { avg_score: 72, avg_energy: 1.1, rates: { body: 100, moving: 90, rhythm: 60, dynamic: 60, sustained: 70 },
+                   body_mode: "full", person_id: 1, dancing_person_count: 1, dancing_hold_sec: 1.0,
+                   checks: [
+                     { key: "body", value: 100, th: 45, passed: true },
+                     { key: "moving", value: 90, th: 50, passed: true },
+                     { key: "energy", value: 1.1, th: 0.65, passed: true },
+                     { key: "score", value: 72, th: 52, passed: true },
+                     { key: "signal", value: 1.71, th: 1, passed: true,
+                       detail: { best: "rhythm", rhythm: 60, dynamic: 60, sustained: 70, th_rhythm: 35, th_dynamic: 35, th_sustained: 40 } }
+                   ],
                    evidence: { periodicity: 0.7, arm_span_ratio: 1.5, limb_independence: 0.8, motion_streak_sec: 4.2 } };
       triggerIncidentReport({ bpm_estimate: 120, person_count: 1 }, wm);
     }
