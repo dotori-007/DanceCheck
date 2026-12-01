@@ -430,7 +430,9 @@ function openEvidenceModal(item) {
   // 판정 채택 사유
   modalReasonsList.innerHTML = "";
   const reasons = Array.isArray(item.reasons) ? [...item.reasons] : [];
-  if (item.includes_pre_roll) {
+  if (item.includes_pre_roll && item.pre_roll_sec) {
+    reasons.unshift(`증거 영상: 감지 이전 ${Number(item.pre_roll_sec).toFixed(1)}초 장면 포함`);
+  } else if (item.includes_pre_roll) {
     reasons.unshift("증거 영상: 감지 이전 장면 포함 (직전 세그먼트 연결)");
   }
   if (item._server_missing) {
@@ -621,51 +623,87 @@ function videoExt(url) {
 }
 
 // 시연용 가상 증거 영상: 캔버스에 춤추는 스틱 피규어를 그려 실제 영상 파일로 녹화
-async function recordDemoClip(durationMs = 3000) {
+// 시연용 증거 영상: 카메라와 같은 [영상+본 트래킹 | 판정 근거·변화 그래프] 좌우 구성을 브라우저에서 직접 녹화
+async function recordDemoClip(durationMs, meta) {
   if (typeof MediaRecorder === "undefined") return null;
+  const P = window.DanceWatchPanel;
+  const H = 480;
+  const LW = 360;
+  const PW = P ? P.PANEL_W : 0;
   const c = document.createElement("canvas");
-  c.width = 640;
-  c.height = 360;
+  c.width = LW + PW;
+  c.height = H;
   if (!c.captureStream) return null;
   const g = c.getContext("2d");
-  const stream = c.captureStream(30);
+  const panel = document.createElement("canvas");
+  panel.width = PW || 1;
+  panel.height = H;
+  const pg = panel.getContext("2d");
+  const stream = c.captureStream(15);
   const mime = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp8", "video/webm"]
     .find(m => { try { return MediaRecorder.isTypeSupported(m); } catch (e) { return false; } }) || "";
-  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : {});
+  const rec = new MediaRecorder(stream, { videoBitsPerSecond: 1000000, ...(mime ? { mimeType: mime } : {}) });
   const chunks = [];
   rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
   const stopped = new Promise(r => { rec.onstop = r; });
 
+  const evidence = (meta.evidence || []).map(e => ({ ...e, ratio: e.ratio ?? 1.3 }));
+  const history = [];
   const line = (x1, y1, x2, y2) => { g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); };
   const t0 = performance.now();
-  let raf = 0;
+  const detectAt = t0 + durationMs * 0.6;
   const draw = () => {
-    const t = (performance.now() - t0) / 1000;
-    g.fillStyle = "#0b0e14";
-    g.fillRect(0, 0, c.width, c.height);
-    const cx = 320, bob = Math.sin(t * 8) * 12, arm = Math.sin(t * 6) * 1.2;
+    const now = performance.now();
+    const t = (now - t0) / 1000;
+    // 왼쪽: 가상 인물 + 본 트래킹
+    g.fillStyle = "#1e293b";
+    g.fillRect(0, 0, LW, H);
+    const cx = LW / 2, bob = Math.sin(t * 8) * 12, arm = Math.sin(t * 6) * 1.2;
     g.strokeStyle = "#38bdf8";
     g.lineWidth = 6;
     g.lineCap = "round";
-    g.beginPath(); g.arc(cx, 110 + bob, 22, 0, Math.PI * 2); g.stroke();
-    line(cx, 132 + bob, cx, 220 + bob);
-    line(cx, 150 + bob, cx - 60 * Math.cos(arm), 150 + bob - 60 * Math.sin(arm));
-    line(cx, 150 + bob, cx + 60 * Math.cos(arm), 150 + bob - 60 * Math.sin(arm));
-    line(cx, 220 + bob, cx - 35 + Math.sin(t * 8) * 10, 300);
-    line(cx, 220 + bob, cx + 35 - Math.sin(t * 8) * 10, 300);
-    g.fillStyle = "#ef4444";
-    g.font = "bold 18px sans-serif";
-    g.fillText("DEMO · 시연용 가상 증거 영상", 20, 32);
-    g.fillStyle = "#ffffff";
-    g.fillText(new Date().toLocaleTimeString("ko-KR"), 20, 340);
-    raf = requestAnimationFrame(draw);
+    g.beginPath(); g.arc(cx, 130 + bob, 24, 0, Math.PI * 2); g.stroke();
+    line(cx, 154 + bob, cx, 270 + bob);
+    line(cx, 180 + bob, cx - 70 * Math.cos(arm), 180 + bob - 70 * Math.sin(arm));
+    line(cx, 180 + bob, cx + 70 * Math.cos(arm), 180 + bob - 70 * Math.sin(arm));
+    line(cx, 270 + bob, cx - 40 + Math.sin(t * 8) * 12, 400);
+    line(cx, 270 + bob, cx + 40 - Math.sin(t * 8) * 12, 400);
+    g.fillStyle = "rgba(0,0,0,0.55)";
+    g.fillRect(8, 8, LW - 16, 24);
+    g.fillStyle = "#fbbf24";
+    g.font = "bold 14px sans-serif";
+    g.textBaseline = "middle";
+    g.fillText("DEMO · 시연용 가상 증거 영상", 16, 20);
+    if (now >= detectAt) {
+      g.strokeStyle = "#ef4444";
+      g.lineWidth = 6;
+      g.strokeRect(3, 3, LW - 6, H - 6);
+    }
+    // 오른쪽: 판정 근거 + 변화 그래프
+    if (P) {
+      const ramp = Math.min(1.5, 0.3 + t / (durationMs / 1000) * 1.6);
+      history.push({ t: now, n: evidence.map((e, i) => ramp * (0.85 + 0.15 * Math.sin(t * 4 + i))) });
+      P.draw(pg, PW, H, {
+        camera: `${meta.camera_id} (${meta.camera_name})`,
+        clock: new Date().toLocaleTimeString("ko-KR", { hour12: false }),
+        alert: now >= detectAt ? { incident_id: meta.incident_id } : null,
+        score: meta.dance_score,
+        evidence,
+        history,
+        now,
+        windowMs: durationMs,
+        marks: now >= detectAt ? [detectAt] : []
+      });
+      g.drawImage(panel, LW, 0);
+    }
   };
   draw();
+  const timer = setInterval(draw, 66);
   rec.start();
   await new Promise(r => setTimeout(r, durationMs));
   rec.stop();
   await stopped;
-  cancelAnimationFrame(raf);
+  clearInterval(timer);
   return new Blob(chunks, { type: rec.mimeType || mime || "video/webm" });
 }
 
@@ -707,13 +745,13 @@ async function triggerDemoSimulation() {
     user_agent: "Presentation Demo Client"
   };
 
-  // 실제 재생 가능한 3초 시연용 영상 생성 (서버에서 MP4로 변환됨)
+  // 실제 재생 가능한 4초 시연용 영상을 브라우저에서 생성 (서버는 저장만 함)
   const origLabel = btnSimulateAlert.textContent;
   btnSimulateAlert.disabled = true;
   btnSimulateAlert.textContent = "⏺ 시연 영상 생성 중...";
   let demoBlob = null;
   try {
-    demoBlob = await recordDemoClip(3000);
+    demoBlob = await recordDemoClip(4000, dummyMetadata);
   } catch (e) {
     console.warn("시연 영상 생성 실패:", e);
   }
@@ -724,8 +762,8 @@ async function triggerDemoSimulation() {
   const demoExt = (demoBlob.type || "").includes("mp4") ? "mp4" : "webm";
   const formData = new FormData();
   formData.append("video", demoBlob, `${dummyMetadata.incident_id}.${demoExt}`);
-  const panelBlob = window.DanceWatchPanel ? await window.DanceWatchPanel.render(dummyMetadata).catch(() => null) : null;
-  if (panelBlob) formData.append("panel", panelBlob, `${dummyMetadata.incident_id}_panel.png`);
+  if (window.DanceWatchPanel && demoBlob.size > 1000) dummyMetadata.evidence_layout = "side_by_side";
+  dummyMetadata.pre_roll_sec = 2.4;
   formData.append("metadata", JSON.stringify(dummyMetadata));
 
   try {

@@ -5,7 +5,8 @@
  * 기능:
  * 1. 온디바이스 MediaPipe 포즈 인식 및 3초 롤링 윈도우 판정 (poseEngine.js)
  * 2. 관제 센터 WebSocket 연결: 1초 주기 상태 하트비트 + 라이브 썸네일(스켈레톤 포함, 1fps)
- * 3. 5초 단위 완결 세그먼트 연속 녹화 (직전 세그먼트 보관 → 감지 이전 장면 포함)
+ * 3. 레코더 2개를 5초 간격으로 엇갈려 연속 녹화 → 감지 시 감지 이전 장면까지 담긴 완결 파일 1개를
+ *    휴대폰에서 바로 완성 (서버는 저장만 하고 영상 변환/이어붙이기를 하지 않음)
  *    녹화 화면 = [왼쪽] 카메라 영상 + 본 트래킹 | [오른쪽] 판정 근거 + 최근 10초 지표 변화 그래프
  * 4. 춤 감지 시 백엔드 /api/incidents 로 증거 영상 및 정량 근거 지표 자동 업로드
  */
@@ -42,17 +43,18 @@ let isWsConnected = false;
 let poseEngine = null;
 let isLoopRunning = false;
 
-// 증거 영상 녹화: 5초 단위 "완결 파일" 세그먼트를 연속 녹화
-// (1초 청크 링버퍼는 앞쪽 헤더 청크가 잘려 나가 재생 불가 파일이 생성되던 문제가 있었음)
-// 직전에 완성된 세그먼트를 보관해 두었다가 감지 시 [직전 + 현재] 세그먼트를 함께 업로드하면
-// 서버가 하나의 MP4로 이어 붙인다 → 감지 이전(춤 시작 장면)까지 증거에 포함됨
-let segRecorder = null;
-let segStartTime = 0;
+// 증거 영상 녹화 (전부 휴대폰에서 처리, 서버 부하 0)
+// 레코더 2개를 5초 간격으로 엇갈려 연속 녹화한다. 춤이 감지되면 "더 오래 녹화 중인" 레코더를
+// POST_ROLL_MS 뒤에 마감 → 감지 이전 5~10초가 이미 담긴 재생 가능한 완결 파일 1개가 나온다.
+// (timeslice 청크 링버퍼는 헤더 청크가 잘려 재생 불가 파일이 생기므로 사용하지 않음)
+const LANE_COUNT = 2;
+const LANE_SPACING_MS = 5000;   // 레코더 간 시작 간격 = 최소 확보되는 감지 이전 장면 길이
+const LANE_MIN_MS = 6000;       // 한 파일의 최소 길이
+const POST_ROLL_MS = 3000;      // 감지 이후 녹화 시간
+const VIDEO_BITRATE = 1000000;  // 1Mbps (업로드/저장 용량 절감)
 let segMime = "";
-let lastSegmentBlob = null;  // 직전에 완성된 세그먼트
-let pendingIncident = null;  // 녹화 완료를 기다리는 사건 { metadata, prevBlob, reportPromise, panelPromise }
-const SEGMENT_MS = 5000;
-const POST_ROLL_MS = 2000;   // 감지 이후 최소 녹화 시간
+let laneGeneration = 0;
+let lanes = [];                 // { rec, startTime, stopAt, timer, incident, composite, gen }
 let lastIncidentUploadTime = 0;
 const INCIDENT_COOLDOWN_MS = 10000; // 동일 사건 중복 업로드 방지 쿨다운 (10초)
 
@@ -78,7 +80,6 @@ const panelCtx = panelCanvas.getContext("2d");
 let compLeftW = 0;
 let compStream = null;
 let compTick = 0;
-let segComposite = false;        // 현재 세그먼트가 합성 화면을 녹화 중인지
 const evidenceHistory = [];      // { t, n: [기준 대비 비율 5개] }
 let lastHistoryT = 0;
 let latestEvidence = [];
@@ -174,7 +175,21 @@ function initMediaRecorder() {
   }
   segMime = pickRecorderMime();
   setupCompositor();
-  startSegment();
+  // 카메라 전환 시 기존 레코더 정리 (대기 중인 사건 영상은 onstop 에서 그대로 업로드됨)
+  lanes.forEach(l => {
+    l.gen = -1;
+    clearTimeout(l.timer);
+    if (l.rec && l.rec.state === "recording") {
+      try { l.rec.stop(); } catch (e) {}
+    }
+  });
+  const gen = ++laneGeneration;
+  lanes = [];
+  for (let i = 0; i < LANE_COUNT; i++) {
+    const lane = { id: i, rec: null, startTime: 0, stopAt: 0, timer: null, incident: null, composite: false, gen };
+    lanes.push(lane);
+    setTimeout(() => startLane(lane), i * LANE_SPACING_MS);
+  }
 }
 
 // 합성 캔버스 크기 결정 (높이 480 고정, 왼쪽 폭은 카메라 비율에 맞춤) 및 녹화 스트림 생성
@@ -268,49 +283,72 @@ setInterval(() => {
   if (!isPageHidden && compStream) drawComposite();
 }, Math.round(1000 / COMP_FPS));
 
-function startSegment() {
-  if (!stream) return;
-  const chunks = [];
+// 다음 마감 시각: 다른 레코더와 LANE_SPACING_MS 만큼 엇갈리도록 정렬
+function nextStopTime(lane, now) {
+  const cycle = LANE_SPACING_MS * LANE_COUNT;
+  const other = lanes.find(l => l !== lane && l.rec && l.rec.state === "recording" && !l.incident);
+  let t = other ? other.stopAt + LANE_SPACING_MS : now + cycle;
+  while (t - now < LANE_MIN_MS) t += cycle;
+  return t;
+}
+
+function scheduleLaneStop(lane, at) {
+  clearTimeout(lane.timer);
+  lane.stopAt = at;
+  const rec = lane.rec;
+  lane.timer = setTimeout(() => {
+    if (lane.rec === rec && rec.state === "recording") rec.stop();
+  }, Math.max(0, at - Date.now()));
+}
+
+function startLane(lane) {
+  const src = compStream || stream;
+  if (!src || lane.gen !== laneGeneration) return;
   let rec;
   try {
-    const opts = { videoBitsPerSecond: 1500000 };
+    const opts = { videoBitsPerSecond: VIDEO_BITRATE };
     if (segMime) opts.mimeType = segMime;
-    rec = new MediaRecorder(compStream || stream, opts);
-    segComposite = !!compStream;
+    rec = new MediaRecorder(src, opts);
   } catch (err) {
     console.warn("MediaRecorder 생성 실패:", err);
     return;
   }
-
+  const chunks = [];
   rec.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) chunks.push(e.data);
   };
-
   rec.onstop = () => {
-    const type = rec.mimeType || segMime || "video/webm";
-    const blob = new Blob(chunks, { type });
-
-    // 사건이 대기 중이면 [직전 세그먼트 + 방금 완성된 세그먼트]를 증거로 업로드
-    if (pendingIncident && blob.size > 0) {
-      const { metadata, prevBlob, reportPromise, panelPromise } = pendingIncident;
-      pendingIncident = null;
-      Promise.all([reportPromise, panelPromise]).then(([incidentId, panelBlob]) => {
-        // 기록 전송이 실패했어도 영상 업로드 시 메타데이터로 서버가 기록을 만든다
-        uploadIncidentVideo(incidentId || metadata.incident_id, blob, prevBlob, panelBlob, metadata);
-      });
+    clearTimeout(lane.timer);
+    const incident = lane.incident;
+    lane.incident = null;
+    if (incident) {
+      const blob = new Blob(chunks, { type: rec.mimeType || segMime || "video/webm" });
+      finishIncidentVideo(incident, blob);
     }
-    if (blob.size > 0) lastSegmentBlob = blob;
-
-    // 현재 활성 레코더일 때만 다음 세그먼트 이어서 녹화 (카메라 전환 시 중복 방지)
-    if (segRecorder === rec) startSegment();
+    // 현재 세대의 레코더만 이어서 녹화 (카메라 전환 시 중복 방지)
+    if (lane.rec === rec && lane.gen === laneGeneration) startLane(lane);
   };
+  lane.rec = rec;
+  lane.composite = !!compStream;
+  lane.startTime = Date.now();
+  rec.start(); // timeslice 없음 → stop 시 헤더 포함 완결 파일 1개
+  scheduleLaneStop(lane, nextStopTime(lane, lane.startTime));
+}
 
-  segRecorder = rec;
-  segStartTime = Date.now();
-  rec.start(); // timeslice 없이 시작 → stop 시 헤더 포함 완결 파일 1개 생성
-  setTimeout(() => {
-    if (rec.state === "recording") rec.stop();
-  }, SEGMENT_MS);
+// 사건용 레코더 선택: 가장 오래 녹화 중인 레코더 (= 감지 이전 장면이 가장 많이 담긴 파일)
+function claimLaneForIncident() {
+  const candidates = lanes.filter(l => l.rec && l.rec.state === "recording" && !l.incident);
+  candidates.sort((a, b) => a.startTime - b.startTime);
+  return candidates[0] || null;
+}
+
+function finishIncidentVideo(incident, blob) {
+  if (!blob.size) return;
+  incident.reportPromise.then(incidentId => {
+    const meta = { ...incident.metadata, pre_roll_sec: Math.round(incident.preRollSec * 10) / 10 };
+    // 기록 전송이 실패했어도 영상 업로드 시 메타데이터로 서버가 기록을 만든다
+    uploadIncidentVideo(incidentId || meta.incident_id, blob, meta);
+  });
 }
 
 // 카메라 상태 캐시 (루프와 하트비트 전송 분리)
@@ -333,7 +371,14 @@ function connectSurveillanceWebSocket() {
     serverStatus.textContent = "관제 센터 연결됨 (LIVE)";
     statusDot.className = "status-dot live";
     // 웹소켓 연결 성공 즉시 0초 등록 하트비트 발송!
-    sendHeartbeatTick();
+    sendHeartbeatTick(true);
+  };
+
+  ws.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === "viewers") setViewerCount(msg.count);
+    } catch (e) {}
   };
 
   ws.onclose = () => {
@@ -382,19 +427,39 @@ function buildHeartbeat(includeThumbnail) {
   };
 }
 
-function sendHeartbeatTick() {
+// 관제 중인 대시보드 수 (서버가 알려줌). 아무도 보고 있지 않으면 썸네일을 보내지 않는다.
+let viewerCount = 1;
+function setViewerCount(n) {
+  const v = Number(n);
+  if (Number.isFinite(v)) viewerCount = v;
+}
+
+// 하트비트: 관제 중이면 1초(썸네일 1fps) / 아무도 안 보면 3초(썸네일 없음) / 판정 상태가 바뀌면 즉시
+const HEARTBEAT_IDLE_MS = 2500; // 1초 타이머 기준 3초마다 전송 (5초 신호 끊김 판정보다 짧게)
+let lastHeartbeatAt = 0;
+let lastSentStatus = "";
+
+function sendHeartbeatTick(force = false) {
+  const now = Date.now();
+  const statusNow = isPageHidden ? "paused" : currentCamState.statusStr;
+  const due = force || viewerCount > 0 || statusNow !== lastSentStatus || now - lastHeartbeatAt >= HEARTBEAT_IDLE_MS;
+  if (!due) return;
+  lastHeartbeatAt = now;
+  lastSentStatus = statusNow;
+  const payload = buildHeartbeat(viewerCount > 0);
+
   // 1순위: WebSocket
   if (isWsOpen()) {
-    ws.send(JSON.stringify(buildHeartbeat(true)));
+    ws.send(JSON.stringify(payload));
   } else {
-    const payload = buildHeartbeat(true);
     // 2순위: WebSocket 미연결 시 HTTP POST 폴링으로 전송 (호스팅/방화벽 대비)
     fetch("/api/camera/heartbeat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
-    }).then(res => {
-      if (res.ok) {
+    }).then(res => res.ok ? res.json() : null).then(data => {
+      if (data) {
+        setViewerCount(data.viewers);
         serverStatus.textContent = "관제 센터 연결됨 (HTTP LIVE)";
         statusDot.className = "status-dot live";
       }
@@ -402,8 +467,7 @@ function sendHeartbeatTick() {
   }
 }
 
-// 1초 주기로 독립적인 하트비트 전송 보장 (비전 AI 로딩 여부와 무관하게 관제 센터에 즉시 노출)
-setInterval(sendHeartbeatTick, 1000);
+setInterval(() => sendHeartbeatTick(false), 1000);
 
 // 화면 꺼짐/앱 전환 시 즉시 '일시정지' 상태를 관제 센터에 알림 (백그라운드에서는 타이머가 멈추므로)
 function announcePause() {
@@ -420,7 +484,7 @@ document.addEventListener("visibilitychange", () => {
   if (isPageHidden) {
     announcePause();
   } else {
-    sendHeartbeatTick();
+    sendHeartbeatTick(true);
   }
 });
 window.addEventListener("pagehide", () => {
@@ -478,20 +542,13 @@ async function reportIncident(metadata, videoExpected) {
   }
 }
 
-// (2) 증거 영상 첨부 (서버가 백그라운드에서 MP4 변환 + 판정 근거 패널 합성)
-async function uploadIncidentVideo(incidentId, videoBlob, prevBlob, panelBlob, metadata) {
+// (2) 증거 영상 첨부: 휴대폰에서 완성된 파일을 그대로 업로드 (서버는 저장만)
+async function uploadIncidentVideo(incidentId, videoBlob, metadata) {
   const makeForm = () => {
     const formData = new FormData();
     const ext = (videoBlob.type || "").includes("mp4") ? "mp4" : "webm";
     formData.append("video", videoBlob, `${incidentId}.${ext}`);
-    if (prevBlob && prevBlob.size > 0) {
-      const prevExt = (prevBlob.type || "").includes("mp4") ? "mp4" : "webm";
-      formData.append("video_prev", prevBlob, `${incidentId}_prev.${prevExt}`);
-    }
-    if (panelBlob && panelBlob.size > 0) {
-      formData.append("panel", panelBlob, `${incidentId}_panel.png`);
-    }
-    // 서버 재시작으로 기록이 사라졌을 때 복원용
+    // 사건 기록 보강(감지 이전 장면 길이) + 서버 재시작으로 기록이 사라졌을 때 복원용
     if (metadata) {
       formData.append("metadata", JSON.stringify({ ...metadata, incident_id: incidentId }));
     }
@@ -502,7 +559,7 @@ async function uploadIncidentVideo(incidentId, videoBlob, prevBlob, panelBlob, m
       method: "POST",
       body: makeForm()
     }));
-    showBanner("✅ 증거 영상 전송 완료 (관제 센터에서 처리 중)", "ok", 3000);
+    showBanner("✅ 증거 영상 전송 완료", "ok", 3000);
   } catch (err) {
     console.error("증거 영상 업로드 실패:", err);
     showBanner(`⚠️ 증거 영상 전송 실패 (${err.message || err}) - 사건 기록은 남아 있음`, "warn", 6000);
@@ -552,9 +609,9 @@ async function triggerIncidentReport(metrics, windowMetrics) {
     user_agent: navigator.userAgent
   };
 
-  const isRecording = !!segRecorder && segRecorder.state === "recording";
-  const composite = isRecording && segComposite;
-  if (composite) metadata.evidence_layout = "side_by_side";
+  const lane = claimLaneForIncident();
+  const isRecording = !!lane;
+  if (lane && lane.composite) metadata.evidence_layout = "side_by_side";
 
   // 녹화 화면 오른쪽 패널: 판정 당시 값을 고정 표시 + 그래프에 감지 시점 표시
   const tNow = performance.now();
@@ -565,25 +622,14 @@ async function triggerIncidentReport(metrics, windowMetrics) {
 
   // (1) 즉시 기록 (영상 여부와 무관)
   const reportPromise = reportIncident(metadata, isRecording);
-  if (!isRecording) return;
+  // 판정 상태 변화를 관제 센터에 즉시 반영
+  sendHeartbeatTick(true);
+  if (!lane) return;
 
-  // (2) 현재 세그먼트(감지 시점 포함)가 끝나면 직전 세그먼트와 함께 영상 첨부
-  // 세그먼트 종료까지 POST_ROLL_MS 보다 많이 남았으면 POST_ROLL_MS 후 조기 마감
-  // 판정 근거 패널은 서버가 확정한 사건 ID로 미리 그려 둔다
-  // 좌우 합성 녹화 중이면 패널이 이미 영상에 들어 있으므로 PNG 패널 불필요
-  const panelPromise = composite ? reportPromise.then(() => null) : reportPromise.then(id =>
-    window.DanceWatchPanel
-      ? window.DanceWatchPanel.render({ ...metadata, incident_id: id || metadata.incident_id }).catch(() => null)
-      : null
-  );
-  pendingIncident = { metadata, prevBlob: lastSegmentBlob, reportPromise, panelPromise };
-  const rec = segRecorder;
-  const remaining = SEGMENT_MS - (Date.now() - segStartTime);
-  if (remaining > POST_ROLL_MS) {
-    setTimeout(() => {
-      if (segRecorder === rec && rec.state === "recording") rec.stop();
-    }, POST_ROLL_MS);
-  }
+  // (2) 가장 오래 녹화 중인 레코더를 감지 POST_ROLL_MS 후 마감 → 완결 파일 1개를 업로드
+  const detectedAt = Date.now();
+  lane.incident = { metadata, reportPromise, preRollSec: (detectedAt - lane.startTime) / 1000 };
+  scheduleLaneStop(lane, detectedAt + POST_ROLL_MS);
 }
 
 // 판정 근거 기준값 (README "춤 판정의 5대 객관적 근거" 표와 동일)
@@ -739,3 +785,18 @@ async function init() {
 }
 
 window.addEventListener("DOMContentLoaded", init);
+
+// 테스트용 훅 (?debug=1 일 때만): 사람이 없어도 사건 흐름/녹화 상태를 점검할 수 있음
+if (urlParams.get("debug") === "1") {
+  window.__danceWatchDebug = {
+    lanes: () => lanes.map(l => ({ id: l.id, state: l.rec && l.rec.state, startTime: l.startTime,
+                                   stopAt: l.stopAt, incident: !!l.incident, composite: l.composite })),
+    viewers: () => viewerCount,
+    simulateIncident: () => {
+      lastIncidentUploadTime = 0;
+      const wm = { avg_score: 72, avg_energy: 1.1, rates: { body: 100, moving: 90, rhythm: 60, dynamic: 60, sustained: 70 },
+                   evidence: { periodicity: 0.7, arm_span_ratio: 1.5, limb_independence: 0.8, motion_streak_sec: 4.2 } };
+      triggerIncidentReport({ bpm_estimate: 120, person_count: 1 }, wm);
+    }
+  };
+}
