@@ -235,6 +235,23 @@ class TwoStepIncidentTests(ServerTestBase):
         self.assertEqual(rec["video_status"], "ready")
         self.assertTrue(rec["includes_pre_roll"])
 
+    def test_created_at_from_camera_is_kept(self):
+        sent = 1796000000000  # 2026-11
+        self.client.post("/api/incidents/report", json={"incident_id": "INC-T", "created_at": sent})
+        self.assertEqual(self.records()[0]["created_at"], sent)
+
+    def test_missing_or_bad_created_at_uses_server_time(self):
+        import time as _time
+        for i, bad in enumerate([None, "어제", True, -5, 10**15]):
+            before = int(_time.time() * 1000)
+            body = {"incident_id": f"INC-T{i}"}
+            if bad is not None:
+                body["created_at"] = bad
+            self.client.post("/api/incidents/report", json=body)
+            after = int(_time.time() * 1000)
+            rec = next(r for r in self.records() if r["incident_id"] == f"INC-T{i}")
+            self.assertTrue(before <= rec["created_at"] <= after, (bad, rec["created_at"]))
+
     def test_duplicate_report_ids_do_not_overwrite(self):
         a = self.client.post("/api/incidents/report", json={"incident_id": "INC-D"}).json()["incident_id"]
         b = self.client.post("/api/incidents/report", json={"incident_id": "INC-D"}).json()["incident_id"]

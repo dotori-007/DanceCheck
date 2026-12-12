@@ -585,6 +585,7 @@ async function triggerIncidentReport(metrics, windowMetrics) {
     camera_id: camId,
     camera_name: camName,
     timestamp: new Date().toLocaleString("ko-KR"),
+    created_at: Date.now(), // 정렬용 (표시용 timestamp 문자열은 순서 비교 불가)
     dance_score: windowMetrics.avg_score,
     confidence: windowMetrics.avg_score,
     checklist: {

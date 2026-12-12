@@ -72,6 +72,7 @@ DanceCheck/
 ├── static/
 │   ├── dashboard.html       # [메인 컴퓨터] 다채널 CCTV 관제 센터 대시보드
 │   ├── dashboard.js         # 대시보드 웹소켓, 경보음, 증거 리포트 인스펙터
+│   ├── incidentOrder.js     # 사건 목록 최신순 정렬 (created_at, 이전 기록은 표시 시각 해석)
 │   ├── dashboard.css        # 전문 보안 관제 센터 다크 테마
 │   ├── camera.html          # [스마트폰] 카메라 노드 웹 클라이언트
 │   ├── camera.js            # 온디바이스 AI, 순환 녹화 버퍼, 자동 증거 업로드
@@ -129,7 +130,8 @@ DanceCheck/
 
 ```bash
 python -m unittest discover -s tests -v   # 서버: 경로 차단, 업로드/MP4 변환/이어붙이기, 토큰
-node tests/poseEngine.test.mjs            # 판정 엔진: fps별·다인원·상반신·순간 동작·근거 일치
+node tests/poseEngine.test.mjs            # 판정 엔진: fps별·다인원·상반신·순간 동작·인식 누락·근거 일치
+node tests/incidentOrder.test.mjs         # 대시보드 사건 목록 정렬
 ```
 
 ## ⚠️ 알려진 제약

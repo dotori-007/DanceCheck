@@ -202,6 +202,29 @@ check("확정 로직: 0.6초 유지 → 미확정, 1.2초 유지 → 확정, 0.5
   assert.equal(feed(450, true), true);
 });
 
+// ---------------------------------------------------------------- 인식 누락 프레임
+console.log("[한 프레임 인식 실패]");
+// 0.5초마다 한 프레임씩 골반이 화면 하단 경계에 걸리고 팔이 가려져
+// 중복 필터는 통과하지만 신체 형태 판정은 실패(mode=null)하는 춤
+const lowVis = lm => lm.map((p, i) =>
+  i === 23 || i === 24 ? { ...p, y: 1.0 } : i >= 13 && i <= 16 ? { ...p, visibility: 0.2 } : p);
+const dropout = (() => {
+  const engine = new PoseEngine();
+  const ASPECT = 16 / 9;
+  let maxTrackId = 0, everConfirmed = false;
+  for (let i = 0; i < 6 * 30; i++) {
+    const t = 1000 + i * (1000 / 30);
+    const lm = i % 15 === 7 ? lowVis(danceFrame(i / 30)) : danceFrame(i / 30);
+    const evalResult = engine.updateMultiPersonTracking(engine.filterDuplicatePoses([lm], ASPECT), t, ASPECT);
+    engine.update3SecondRollingWindow(t, evalResult);
+    for (const id of engine.tracks.keys()) maxTrackId = Math.max(maxTrackId, id);
+    if (engine.windowMetrics.confirmed) everConfirmed = true;
+  }
+  return { maxTrackId, everConfirmed, wm: engine.windowMetrics };
+})();
+check("인식 실패 프레임이 끼어도 같은 사람으로 계속 추적된다", () => assert.equal(dropout.maxTrackId, 1));
+check("인식 실패 프레임이 끼어도 춤 판정이 확정된다", () => assert.equal(dropout.everConfirmed, true));
+
 // ---------------------------------------------------------------- 근거 일치
 console.log("[판정 근거 = 실제 판정]");
 const all = { dance, shake, still, duo, both, upperDance, burst };

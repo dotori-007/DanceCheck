@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import math
+import time
 import asyncio
 import uuid
 import socket
@@ -527,6 +529,17 @@ async def update_incident(incident_id: str, fields: Dict[str, Any]) -> Optional[
     return None
 
 
+def _epoch_ms(value: Any) -> int:
+    """카메라가 보낸 발생 시각(epoch ms)을 검증해 반환, 없거나 이상하면 서버 수신 시각"""
+    now_ms = int(time.time() * 1000)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        ms = int(value)
+        # 2020-01-01 이후 ~ 서버 시각 + 1일 이내만 신뢰 (휴대폰 시계 오차 허용)
+        if 1577836800000 <= ms <= now_ms + 86_400_000:
+            return ms
+    return now_ms
+
+
 def build_incident_record(data: Dict[str, Any], video_status: str) -> Dict[str, Any]:
     incident_id = sanitize_id(data.get("incident_id")) or f"INC-{uuid.uuid4().hex[:8].upper()}"
     return {
@@ -534,6 +547,8 @@ def build_incident_record(data: Dict[str, Any], video_status: str) -> Dict[str, 
         "camera_id": sanitize_id(data.get("camera_id")) or "CAM-UNKNOWN",
         "camera_name": data.get("camera_name", "미지정 카메라"),
         "timestamp": data.get("timestamp", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        # 정렬용 발생 시각(epoch ms). 표시용 timestamp 는 로캘 문자열이라 순서 비교에 쓸 수 없다.
+        "created_at": _epoch_ms(data.get("created_at")),
         "video_url": None,
         # pending: 녹화 중 / processing: 서버 변환 중 / ready: 재생 가능 / raw: 변환 실패(원본) / none: 영상 없음
         "video_status": video_status,
