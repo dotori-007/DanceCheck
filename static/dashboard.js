@@ -511,9 +511,7 @@ async function fetchIncidents() {
           map.set(item.incident_id, { ...item, _server_missing: true });
         }
       });
-      incidentsData = Array.from(map.values()).sort((a, b) => {
-        return (b.timestamp || "").localeCompare(a.timestamp || "");
-      });
+      incidentsData = Array.from(map.values()).sort(IncidentOrder.compareIncidentsNewestFirst);
       saveIncidentsToCache();
       renderIncidentsList();
       return;
@@ -543,7 +541,16 @@ async function clearAllIncidents() {
       }
       try { sessionStorage.setItem("dw_admin_token", token); } catch (e) {}
     }
-  } catch (err) {}
+    if (!res.ok) {
+      // 서버 기록이 남아 있으므로 화면·캐시도 그대로 둔다 (지워진 것처럼 보이면 안 됨)
+      alert(`서버에서 기록을 삭제하지 못했습니다 (HTTP ${res.status}). 기록은 그대로 유지됩니다.`);
+      return;
+    }
+  } catch (err) {
+    console.warn("사건 기록 삭제 요청 실패:", err);
+    alert("서버에 연결할 수 없어 기록을 삭제하지 못했습니다. 기록은 그대로 유지됩니다.");
+    return;
+  }
   incidentsData = [];
   localStorage.removeItem(LOCAL_STORAGE_KEY);
   renderIncidentsList();
@@ -723,6 +730,7 @@ async function triggerDemoSimulation() {
     camera_id: "CAM-01",
     camera_name: "홀 중앙 (테이블 4)",
     timestamp: new Date().toLocaleString("ko-KR"),
+    created_at: Date.now(),
     dance_score: 78.4,
     confidence: 85.0,
     checklist: {
