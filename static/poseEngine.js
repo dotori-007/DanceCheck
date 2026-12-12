@@ -181,6 +181,9 @@ class PersonTrack {
     this.id = id;
     this.lastSeen = 0;      // 마지막으로 보인 프레임 시각 (ms)
     this.prevTs = null;
+    // 다음 프레임 매칭 기준점 (어깨 중심). prevJoints 는 이동량 계산용이라
+    // 신체 인식 형태가 바뀌면 비워지므로 매칭에는 쓰지 않는다.
+    this.anchor = null;
 
     // 리듬 분석용 최근 2초 기록
     this.history = [];
@@ -759,9 +762,9 @@ export class PoseEngine {
       let best = null;
       let bestDist = Infinity;
       for (const track of this.tracks.values()) {
-        if (matched.has(track.id) || !track.prevJoints) continue;
+        if (matched.has(track.id) || !track.anchor) continue;
         const f = Math.min(2.5, Math.max(1, (timestamp - track.lastSeen) / REF_MS));
-        const dist = Math.hypot((pd.nx - track.prevJoints.nx) * aspectRatio, pd.ny - track.prevJoints.ny);
+        const dist = Math.hypot((pd.nx - track.anchor.nx) * aspectRatio, pd.ny - track.anchor.ny);
         if (dist < JUDGE_CONFIG.matchRadius * f && dist < bestDist) {
           bestDist = dist;
           best = track;
@@ -772,6 +775,7 @@ export class PoseEngine {
         this.tracks.set(best.id, best);
       }
       matched.add(best.id);
+      best.anchor = { nx: pd.nx, ny: pd.ny };
       best.update(pd.landmarks, timestamp, pd.head, aspectRatio);
       best.recordWindow(timestamp);
       pd.matchedTrack = best;
